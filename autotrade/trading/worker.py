@@ -6,6 +6,7 @@ import asyncio
 import logging
 import uuid
 from collections import deque
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from enum import Enum
 from typing import Awaitable, Callable
@@ -13,15 +14,15 @@ from typing import Awaitable, Callable
 from ..clock import Clock, utc_day_start
 from ..errors import (BrokerError, Disconnected, ModeMismatch, RateLimited, SessionExpired, VaultError)
 from ..market.feed import SharedMarketFeed
-from ..notify import (NullNotifier, Notifier, daily_summary_text, failed_text, low_balance_text, opened_text,
-                      settled_text, skipped_text)
+from ..notify import (NullNotifier, Notifier, asset_switched_text, daily_summary_text, failed_text,
+                      low_balance_text, opened_text, settled_text, skipped_text)
 from ..storage.transient import is_transient
 from ..storage.repo import BalanceRow, BotState, Repository, summarize
 from ..vault.service import TokenVault
 from .broker import BrokerClient, TradeOutcome, account_is_demo, map_exception
 from .models import DEMO, Decision, TradeRecord, TradingSettings
 from .risk import RiskManager, RiskState
-from .router import route
+from .router import ROTATION_CANDIDATES, display_asset_name, route, select_next_asset
 from .strategy import STRATEGIES, MultiAssetStrategy, Strategy
 
 log = logging.getLogger("autotrade.worker")
@@ -53,6 +54,7 @@ class StakeTracker:
         self.step = 0
         self.win_streak = 0
         self.loss_streak = 0
+        self.asset_losses: dict[str, int] = {}
         self._key: tuple | None = None
 
     def sync(self, s: TradingSettings, day: object = None) -> None:
@@ -63,19 +65,42 @@ class StakeTracker:
     def stake_for(self, s: TradingSettings) -> float:
         return s.ladder_stake(self.step)
 
-    def record(self, s: TradingSettings, outcome: str | None) -> None:
+    def reset_asset_losses(self, asset: str | None = None) -> None:
+        if asset is None:
+            self.asset_losses.clear()
+        else:
+            self.asset_losses.pop(asset, None)
+
+    def record(self, s: TradingSettings, outcome: str | None, asset: str | None = None) -> bool:
+        """Record trade outcome. Returns True when a loss-sequence asset switch should trigger."""
         if outcome == "win":
             self.win_streak, self.loss_streak, self.step = self.win_streak + 1, 0, 0
-        elif outcome == "loss":
+            if asset:
+                self.asset_losses[asset] = 0
+            return False
+        if outcome == "loss":
             self.win_streak, self.loss_streak = 0, self.loss_streak + 1
             if s.stake_mode == "martingale":
-                self.step = 0 if self.step >= 2 else self.step + 1
-        elif outcome == "draw":
-            pass
-        else:
+                if self.step >= 2:
+                    self.step = 0
+                    if asset:
+                        self.asset_losses[asset] = 0
+                    return True
+                self.step += 1
+                return False
             self.step = 0
-        if s.stake_mode != "martingale":
-            self.step = 0
+            if asset:
+                count = self.asset_losses.get(asset, 0) + 1
+                self.asset_losses[asset] = count
+                if count >= 2:
+                    return True
+            return False
+        if outcome == "draw":
+            if s.stake_mode != "martingale":
+                self.step = 0
+            return False
+        self.step = 0
+        return False
 
 
 class WorkerStatus(str, Enum):
@@ -642,7 +667,10 @@ class UserWorker:
             profit = compute_profit(out, stake, payout)
             original = info.get("settings", self.settings)
             self.stakes.step = info.get("stake_step", 0)
-            self.stakes.record(original, out.result if profit is not None else "unknown")
+            asset_id = info.get("asset_id")
+            should_rotate = self.stakes.record(
+                original, out.result if profit is not None else "unknown", asset=asset_id
+            )
             if profit is None:
                 await self._repo.update_trade(self.user_id, ref, status="unknown", error="result unavailable")
             else:
@@ -657,7 +685,9 @@ class UserWorker:
                                              step=self.stakes.step, martingale=s.stake_mode == "martingale"),
                                 reply_to=ref)
                 await self._on_settled(info.get("mode") or self.settings.mode)
-                if info.get("settings", self.settings) == self.settings:
+                if should_rotate and asset_id and not self._stop.is_set():
+                    await self._rotate_asset(broker, asset_id, info.get("asset") or asset_id)
+                elif info.get("settings", self.settings) == self.settings:
                     recover = self._recovery_decision(out.result, info)
         except asyncio.CancelledError:
             raise  # left 'open'; the next session adopts it
@@ -682,6 +712,38 @@ class UserWorker:
         if not self._trackers:
             self._martingale_active = False
             self.stakes.step = 0
+
+    async def _rotate_asset(self, broker: BrokerClient, old_symbol: str, old_name: str) -> str | None:
+        """Switch to the highest-paying open asset (>= 80%), excluding the asset that hit the loss limit."""
+        s = self.settings
+        if s.daily_stop_loss is not None:
+            day = utc_day_start(self._clock.utcnow())
+            pnl = await self._repo.realized_pnl_since(self.user_id, day, s.mode)
+            if pnl <= -s.daily_stop_loss:
+                return None
+        candidates = [c for c in dict.fromkeys((*ROTATION_CANDIDATES, *s.route_assets)) if c != old_symbol]
+        payouts = await self._payouts(broker, candidates)
+        picked = select_next_asset(payouts, exclude=old_symbol, min_payout=max(80, s.min_payout))
+        self.stakes.reset_asset_losses(old_symbol)
+        if picked is None:
+            log.info("user %s: no eligible asset >= 80%% payout to rotate from %s", self.user_id, old_symbol)
+            return None
+        new_symbol, new_payout = picked
+        self.stakes.reset_asset_losses(new_symbol)
+        self.stakes.step = 0
+        new_route = tuple(a for a in s.route_assets if a != new_symbol)
+        updated = replace(s, symbol_otc=new_symbol, route_assets=new_route)
+        self.settings = updated
+        try:
+            await self._repo.save_settings(self.user_id, updated)
+        except Exception:
+            log.warning("could not persist rotated asset %s for user %s", new_symbol, self.user_id)
+        self._alert(asset_switched_text(
+            old_asset=old_name, new_asset=display_asset_name(new_symbol), payout=new_payout
+        ))
+        if self._wake is not None:
+            self._wake.set()
+        return new_symbol
 
     def _recovery_decision(self, result: str | None, info: dict) -> Decision | None:
         """Martingale: after a loss that moved the ladder up (step 1 = x2, step 2 = x4), re-enter at once on

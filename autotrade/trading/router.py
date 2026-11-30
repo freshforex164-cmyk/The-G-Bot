@@ -13,6 +13,34 @@ from .models import Decision
 
 # Pocket Option symbols: Brent Oil OTC, Gold OTC.
 PRIORITY_ASSETS: tuple[str, ...] = ("UKBrent_otc", "XAUUSD_otc")
+ROTATION_CANDIDATES: tuple[str, ...] = (
+    "UKBrent_otc",
+    "XAUUSD_otc",
+    "EURUSD_otc",
+    "GBPUSD_otc",
+    "USDJPY_otc",
+    "AUDCAD_otc",
+    "EURJPY_otc",
+    "AUDUSD_otc",
+    "USDCAD_otc",
+    "USDCHF_otc",
+    "EURGBP_otc",
+    "NZDUSD_otc",
+)
+ASSET_DISPLAY_NAMES: dict[str, str] = {
+    "UKBrent_otc": "Brent Oil OTC",
+    "XAUUSD_otc": "Gold OTC",
+    "EURUSD_otc": "EUR/USD OTC",
+    "GBPUSD_otc": "GBP/USD OTC",
+    "USDJPY_otc": "USD/JPY OTC",
+    "AUDCAD_otc": "AUD/CAD OTC",
+    "EURJPY_otc": "EUR/JPY OTC",
+    "AUDUSD_otc": "AUD/USD OTC",
+    "USDCAD_otc": "USD/CAD OTC",
+    "USDCHF_otc": "USD/CHF OTC",
+    "EURGBP_otc": "EUR/GBP OTC",
+    "NZDUSD_otc": "NZD/USD OTC",
+}
 
 
 @dataclass(frozen=True)
@@ -61,3 +89,36 @@ def route(decisions: list[Decision], payouts: dict[str, int | None], min_payout:
             eligible.append((-int(p), priority(d.asset), i, d))
     eligible.sort(key=lambda e: e[:3])
     return RouteResult([(d, -neg) for neg, _, _, d in eligible], rejected)
+
+
+def display_asset_name(symbol: str) -> str:
+    return ASSET_DISPLAY_NAMES.get(symbol, symbol)
+
+
+def select_next_asset(
+    payouts: dict[str, int | float | None],
+    *,
+    exclude: str,
+    min_payout: int = 80,
+) -> tuple[str, int] | None:
+    """Pick the highest-paying open asset (>= min_payout), excluding ``exclude``.
+
+    Tie-breaker: PRIORITY_ASSETS (Brent Oil OTC, Gold OTC) first, then symbol order.
+    """
+    floor = max(80, int(min_payout))
+    candidates: list[tuple[int, int, str, int]] = []
+    for sym, raw in payouts.items():
+        if not sym or sym == exclude or raw is None:
+            continue
+        try:
+            p = int(raw)
+        except (TypeError, ValueError):
+            continue
+        if p < floor:
+            continue
+        candidates.append((-p, priority(sym), sym, p))
+    if not candidates:
+        return None
+    candidates.sort(key=lambda item: item[:3])
+    _, _, best_sym, best_payout = candidates[0]
+    return best_sym, best_payout

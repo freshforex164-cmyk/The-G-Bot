@@ -148,6 +148,13 @@ def session_expired_text(kind: str) -> str:
             "will be placed on it.\nSend /at_login to reconnect.")
 
 
+def asset_switched_text(*, old_asset: str, new_asset: str, payout: int) -> str:
+    return (
+        f"🔄 Loss limit reached on {old_asset}. "
+        f"Switched automatically to {new_asset} (Payout: {payout}%) to continue trading."
+    )
+
+
 def failed_text(*, asset: str, direction: str, setup: str = "") -> str:
     return (f"⚠️ Auto-Trade could not place {asset} {direction_line(direction)[2:]} ({setup_name(setup)}). "
             "Pocket Option did not accept the order; nothing was traded.")

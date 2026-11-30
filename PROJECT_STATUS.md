@@ -84,3 +84,10 @@
 ## Needs your action
 - Deploy, apply `autotrade/schema.sql`, then confirm a Demo login, balance and one Demo trade with alerts
   before switching to Real.
+
+## Automated Asset Rotation on Loss Sequences & Payout Filtering (Stage 1)
+- **Martingale Mode**: When a complete 3-trade sequence (Base 1x -> Step 1 2x -> Step 2 4x) ends in a loss on the current asset, resets the stake back to the base amount and automatically switches the active trading symbol to a different eligible asset.
+- **Fixed Mode**: Tracks consecutive losses per asset; after 2 consecutive losses on the current asset, automatically switches to a different eligible asset and resets the consecutive loss counter to zero.
+- **Payout Guardrails**: Queries the live broker payout feed/dictionary (`select_next_asset` in `autotrade/trading/router.py`), filters for open assets with payout >= 80%, excludes the triggering asset, and prioritizes highest payouts with Brent Oil OTC (`UKBrent_otc`) and Gold OTC (`XAUUSD_otc`) as tie-breakers.
+- **Notifications & Continuation**: Sends a brief Telegram notification (`🔄 Loss limit reached on [Old Asset]. Switched automatically to [New Asset] (Payout: XX%) to continue trading.`) and immediately persists/resumes scanning on the newly selected asset.
+- **Tests**: Added `autotrade/tests/test_asset_rotation.py` covering Martingale 3-loss rotation, Fixed 2-loss rotation, payout >= 80% filtering, and Telegram alert formatting.
