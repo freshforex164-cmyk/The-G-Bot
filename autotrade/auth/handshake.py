@@ -200,6 +200,15 @@ ERROR_MESSAGES = {
                            "from your email or authenticator app into the Pocket Option page within a few minutes.",
 }
 CHALLENGE_ERRORS = {"turnstile": "turnstile_blocked", "captcha": "captcha_required", "two_factor": "two_factor_required"}
+# Datacenter IPs (Oracle Cloud, Render) are often blocked by Pocket Option's Cloudflare checks. These
+# failures point the user at the no-browser path: pasting their SSID with /at_session.
+SSID_FALLBACK_HINT = ("\n\nIf the sign-in keeps getting blocked on the server, connect without it: send "
+                      "/at_session, pick Demo or Real, and paste your session (SSID) from a browser where you're "
+                      "logged in to Pocket Option.")
+BLOCK_ERRORS = ("browser_unavailable", "broker_rate_limited", "login_timeout", "turnstile_blocked", "captcha_required", "capture_failed")
+for _code in BLOCK_ERRORS:
+    if _code in ERROR_MESSAGES:
+        ERROR_MESSAGES[_code] += SSID_FALLBACK_HINT
 ALLOWED_KEYS = {"Enter", "Tab", "Backspace", "Delete", "Escape", "ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "Space"}
 
 
