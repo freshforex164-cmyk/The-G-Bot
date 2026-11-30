@@ -27,6 +27,7 @@ LOGIN_LINK_TTL_SECONDS = 900          # the /at_login link works for 15 minutes
 SIGNAL_TOKEN_TTL_SECONDS = 30         # a signal hand-off token only places that one signal
 SERVICE_SUBJECT = "service:gbot"      # GBot itself, for the "who is auto-trading" list
 ROSTER_MAX_AGE_SECONDS = 20.0
+STARTING_GRACE_SECONDS = 90.0
 
 
 def _b64(data: bytes) -> str:
@@ -213,7 +214,7 @@ class AutotradeRoster:
         self._ids.add(int(chat_id))
         self._added_at[int(chat_id)] = self._clock()
 
-    def release(self, chat_id: int, grace: float = 90.0) -> None:
+    def release(self, chat_id: int, grace: float = STARTING_GRACE_SECONDS) -> None:
         """Discard unless the chat started auto-trading within ``grace`` seconds (worker still starting)."""
         started = self._added_at.get(int(chat_id))
         if started is not None and self._clock() - started < grace:
@@ -222,6 +223,7 @@ class AutotradeRoster:
 
     def discard(self, chat_id: int) -> None:
         self._ids.discard(int(chat_id))
+        self._added_at.pop(int(chat_id), None)   # an explicit stop ends the starting grace at once
 
     @property
     def stale(self) -> bool:
@@ -238,5 +240,8 @@ class AutotradeRoster:
             except Exception:
                 self._fetched_at = self._clock() - self.max_age / 2    # retry soon, keep the old list
                 return False
-            self._ids, self._fetched_at = ids, self._clock()
+            now = self._clock()
+            # Keep chats whose worker is still starting (not yet on the service list): no drop to Signal Mode.
+            starting = {uid for uid, t in self._added_at.items() if now - t < STARTING_GRACE_SECONDS}
+            self._ids, self._fetched_at = set(ids) | (self._ids & starting), now
             return True

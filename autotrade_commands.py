@@ -8,6 +8,7 @@ instead of a new browser sign-in. The only way to connect is the secure email/pa
 """
 from __future__ import annotations
 
+import asyncio
 import logging
 import math
 import re
@@ -77,6 +78,9 @@ SET_MENU_TEXT = (
     "⚙️ Settings: tap a button to change it.\n"
     "Custom amount? Type e.g. /at_set stake 3 or /at_set stop_balance 75"
 )
+
+
+SETUP_BALANCE_TIMEOUT = 2.5   # seconds the setup screen waits for a balance before showing it later
 
 
 def settings_menu_markup() -> dict[str, Any]:
@@ -406,13 +410,13 @@ class AutotradeCommands:
         connected = (sessions.get(kind) or {}).get("status") == "active"
         balance = None
         if connected:
-            try:   # last known reading: quick, no broker round trip
-                data = await self.client.balance(uid, fresh=False)
+            try:   # quick reading, capped so a slow broker never freezes the setup screen
+                data = await asyncio.wait_for(self.client.balance(uid, fresh=False), timeout=SETUP_BALANCE_TIMEOUT)
                 if isinstance(data.get("balance"), (int, float)) and _session_kind(
                         "live" if data.get("account") == "real" else "demo") == kind:
                     balance = float(data["balance"])
-            except AutotradeError:
-                balance = None
+            except (AutotradeError, asyncio.TimeoutError):
+                balance = None   # shown as "checked before you start"; Start always reads a fresh balance
         return {"settings": settings, "mode": mode, "kind": kind, "connected": connected,
                 "sessions": sessions, "balance": balance}
 
