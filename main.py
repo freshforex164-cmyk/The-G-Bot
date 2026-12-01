@@ -11,6 +11,7 @@ from typing import Sequence
 
 import config
 from admin_http import AdminHttpServer
+from asset_rotation_sync import run_rotation_sync
 from autotrade_client import AutotradeClient, AutotradeRoster
 from autotrade_commands import AUTOTRADE_ADMIN_COMMANDS, AUTOTRADE_COMMANDS
 from broker.pocket_option import (
@@ -747,7 +748,9 @@ async def run_serve() -> None:
     poll_task = asyncio.create_task(polling.run(stop_event), name="gbot-telegram-polling")
     http_task = asyncio.create_task(status_server.serve_forever(), name="gbot-health-http")
     status_task = asyncio.create_task(startup_status(), name="gbot-startup-status")
-    service_tasks = (scan_task, poll_task, http_task)
+    rotation_task = asyncio.create_task(run_rotation_sync(autotrade, scanner, subscribers, stop_event),
+                                        name="gbot-asset-rotation-sync")
+    service_tasks = (scan_task, poll_task, http_task, rotation_task)
     try:
         done, _pending = await asyncio.wait(
             service_tasks, return_when=asyncio.FIRST_COMPLETED

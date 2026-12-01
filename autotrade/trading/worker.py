@@ -22,7 +22,8 @@ from ..vault.service import TokenVault
 from .broker import BrokerClient, TradeOutcome, account_is_demo, map_exception
 from .models import DEMO, Decision, TradeRecord, TradingSettings
 from .risk import RiskManager, RiskState
-from .router import ROTATION_CANDIDATES, display_asset_name, route, select_next_asset
+from .router import display_asset_name, route
+from .rotation import select_open_asset
 from .strategy import STRATEGIES, MultiAssetStrategy, Strategy
 
 log = logging.getLogger("autotrade.worker")
@@ -35,6 +36,7 @@ SEEN_SIGNAL_IDS = 500
 TRADE_EXPIRY_SECONDS = 60
 # Pre-order balance read: a slow broker answer must not let the signal expire (the last reading is used instead).
 PRE_ORDER_BALANCE_TIMEOUT = 2.5
+INACTIVITY_SECONDS = 300
 # Skips that are normal while following every GBot signal: counted in /at_status, no Telegram message (otherwise
 # each skipped signal would reach the chat as a buy/sell text, which Auto-Trade mode must not send).
 QUIET_SKIPS = frozenset({"payout_below_minimum", "max_concurrent", "cooldown", "duplicate_asset", "duplicate",
@@ -170,6 +172,11 @@ class UserWorker:
         self._open_stakes: dict[str, float] = {}
         self._open_until: dict[str, float] = {}       # ref -> monotonic time its expiry passes
         self.skipped: dict[str, int] = {}             # reason -> signals skipped since start
+        self._selected_asset: str | None = None
+        self._rotation_pending: tuple[str, str, str] | None = None
+        self._rotation_retry_at = 0.0
+        self.rotation: dict | None = None
+        self._idle_since = self._clock.monotonic()
         self._alerted_reason: str | None = None       # actionable skip already told to the user
 
     # -- control ------------------------------------------------------------------------------
@@ -179,7 +186,34 @@ class UserWorker:
         self._stop.set()
 
     def apply_settings(self, s: TradingSettings) -> None:
+        previous = self.settings
+        if (previous.symbol_otc, previous.mode, previous.stake_mode, previous.effective_base_stake) != (
+                s.symbol_otc, s.mode, s.stake_mode, s.effective_base_stake):
+            self._rotation_pending = self.rotation = None
+            self._selected_asset = s.symbol_otc if previous.symbol_otc != s.symbol_otc else self._selected_asset
+            self.stakes.step = 0
+            self.stakes.reset_asset_losses()
+            self._pending.clear()
+            self._idle_since = self._clock.monotonic()
         self.settings = s
+        if self._wake is not None:
+            self._wake.set()
+
+    def acknowledge_rotation(self, asset: str) -> bool:
+        change = self.rotation
+        if change is None or change['asset'] != asset or self.settings.symbol_otc != asset:
+            return False
+        self.rotation = None
+        self._idle_since = self._clock.monotonic()
+        text = asset_switched_text(old_asset=change['old_name'], new_asset=display_asset_name(asset),
+                                   payout=change['payout'])
+        if change['reason'] != 'loss':
+            text = text.replace('Loss limit reached', 'Martingale cycle completed' if change['reason'] == 'win'
+                                else '5-minute inactivity limit reached')
+        self._alert(text)
+        if self._wake is not None:
+            self._wake.set()
+        return True
 
     @property
     def open_count(self) -> int:
@@ -218,6 +252,11 @@ class UserWorker:
             return "not_running"
         if not self.settings.follow_signals:
             return "follow_signals_off"
+        if self._rotation_pending or self.rotation:
+            return "asset_rotation_pending"
+        if self._selected_asset and d.asset != self._selected_asset:
+            return "inactive_asset"
+        self._idle_since = self._clock.monotonic()
         if d.signal_id and d.signal_id in self._seen:
             return "duplicate"
         if self._expired(d):
@@ -368,13 +407,30 @@ class UserWorker:
         try:
             while not self._stop.is_set():
                 s = self.settings
-                if s.mode != s0.mode or s.strategy != s0.strategy or s.follow_signals != follow or \
-                        (not follow and strategy.required_symbols(s) != symbols):
+                if not self._trackers and not self._is_halted() and self.status == WorkerStatus.RUNNING:
+                    if not self.rotation and not self._rotation_pending and self._clock.monotonic() - self._idle_since >= INACTIVITY_SECONDS:
+                        old = self._selected_asset or s.symbol_otc
+                        self._rotation_pending = (old, display_asset_name(old), 'idle')
+                    if self._rotation_pending and self._clock.monotonic() >= self._rotation_retry_at:
+                        await self._rotate_asset(broker, *self._rotation_pending)
+                        s = self.settings
+                if self._rotation_pending or self.rotation:
+                    continue
+                if s.mode != s0.mode or s.strategy != s0.strategy or s.follow_signals != follow:
                     await self._drain(broker)
-                    return  # run() reconnects with the new account / strategy
+                    return  # only account/strategy changes reconnect
+                if not follow and strategy.required_symbols(s) != symbols:
+                    new_symbols = strategy.required_symbols(s)
+                    factory = self._strategies[s.strategy]
+                    strategy = MultiAssetStrategy(factory) if s.route_assets else factory()
+                    await self._feed.acquire(new_symbols)
+                    await self._feed.release(symbols)
+                    symbols = new_symbols
+                    if self.rotation:
+                        self.acknowledge_rotation(self.rotation['asset'])
                 try:
                     wake = getattr(strategy, "next_wake_seconds", None)
-                    timeout = 1.0 if follow or not callable(wake) else wake()
+                    timeout = 1.0 if follow or not callable(wake) else min(1.0, wake())
                     await asyncio.wait_for(ev.wait(), timeout=timeout)
                 except asyncio.TimeoutError:
                     pass
@@ -541,6 +597,12 @@ class UserWorker:
     async def _try_trade(self, broker: BrokerClient, d: Decision, s: TradingSettings, symbols: tuple[str, ...],
                          *, pushed: bool = False, payout: int | None = None) -> None:
         async with self._execution_lock:
+            if self._rotation_pending or self.rotation or s != self.settings:
+                self._note('asset_rotation_pending')
+                return
+            if self._selected_asset and d.asset != self._selected_asset:
+                self._note('inactive_asset')
+                return
             recovery = d.meta.get("martingale_recovery") is True
             if s.stake_mode == "martingale" and (self._martingale_active or self._trackers) and not recovery:
                 self._note("martingale_in_progress")
@@ -671,6 +733,13 @@ class UserWorker:
             should_rotate = self.stakes.record(
                 original, out.result if profit is not None else "unknown", asset=asset_id
             )
+            if (should_rotate or (original.stake_mode == 'martingale' and out.result == 'win')) and asset_id and original == self.settings:
+                self._rotation_pending = (asset_id, info.get('asset') or asset_id, 'loss' if should_rotate else 'win')
+                self._pending.clear()
+                self._rotation_retry_at = 0.0
+                if self._wake is not None:
+                    self._wake.set()
+            self._idle_since = self._clock.monotonic()
             if profit is None:
                 await self._repo.update_trade(self.user_id, ref, status="unknown", error="result unavailable")
             else:
@@ -685,9 +754,7 @@ class UserWorker:
                                              step=self.stakes.step, martingale=s.stake_mode == "martingale"),
                                 reply_to=ref)
                 await self._on_settled(info.get("mode") or self.settings.mode)
-                if should_rotate and asset_id and not self._stop.is_set():
-                    await self._rotate_asset(broker, asset_id, info.get("asset") or asset_id)
-                elif info.get("settings", self.settings) == self.settings:
+                if not self._rotation_pending and info.get("settings", self.settings) == self.settings:
                     recover = self._recovery_decision(out.result, info)
         except asyncio.CancelledError:
             raise  # left 'open'; the next session adopts it
@@ -713,37 +780,47 @@ class UserWorker:
             self._martingale_active = False
             self.stakes.step = 0
 
-    async def _rotate_asset(self, broker: BrokerClient, old_symbol: str, old_name: str) -> str | None:
-        """Switch to the highest-paying open asset (>= 80%), excluding the asset that hit the loss limit."""
-        s = self.settings
-        if s.daily_stop_loss is not None:
-            day = utc_day_start(self._clock.utcnow())
-            pnl = await self._repo.realized_pnl_since(self.user_id, day, s.mode)
-            if pnl <= -s.daily_stop_loss:
+    async def _rotate_asset(self, broker: BrokerClient, old_symbol: str, old_name: str, reason: str = 'loss') -> str | None:
+        """Read once, persist once, then wait for the real chart before announcing success."""
+        async with self._execution_lock:
+            if self._stop.is_set() or self._trackers or self.rotation:
                 return None
-        candidates = [c for c in dict.fromkeys((*ROTATION_CANDIDATES, *s.route_assets)) if c != old_symbol]
-        payouts = await self._payouts(broker, candidates)
-        picked = select_next_asset(payouts, exclude=old_symbol, min_payout=max(80, s.min_payout))
-        self.stakes.reset_asset_losses(old_symbol)
-        if picked is None:
-            log.info("user %s: no eligible asset >= 80%% payout to rotate from %s", self.user_id, old_symbol)
-            return None
-        new_symbol, new_payout = picked
-        self.stakes.reset_asset_losses(new_symbol)
-        self.stakes.step = 0
-        new_route = tuple(a for a in s.route_assets if a != new_symbol)
-        updated = replace(s, symbol_otc=new_symbol, route_assets=new_route)
-        self.settings = updated
-        try:
-            await self._repo.save_settings(self.user_id, updated)
-        except Exception:
-            log.warning("could not persist rotated asset %s for user %s", new_symbol, self.user_id)
-        self._alert(asset_switched_text(
-            old_asset=old_name, new_asset=display_asset_name(new_symbol), payout=new_payout
-        ))
-        if self._wake is not None:
-            self._wake.set()
-        return new_symbol
+            self._rotation_retry_at = self._clock.monotonic() + 10
+            original = self.settings
+            reader = getattr(broker, 'rotation_market', None)
+            if not callable(reader):
+                self._note('rotation_market_unavailable')
+                return None
+            try:
+                rows, payouts = await asyncio.wait_for(reader(), timeout=12)
+                picked = select_open_asset(rows, payouts, old_symbol, original.min_payout)
+                if picked is None:
+                    self._note('no_eligible_rotation_asset')
+                    return None
+                if self.settings != original or self._stop.is_set():
+                    return None
+                symbol, payout = picked
+                updated = replace(original, symbol_otc=symbol, route_assets=())
+                await self._repo.save_settings(self.user_id, updated)
+                if self.settings != original or self._stop.is_set():
+                    return None
+                self.settings = updated
+                self._selected_asset = symbol
+                self.stakes.step = 0
+                self.stakes.reset_asset_losses()
+                self._pending.clear()
+                self._rotation_pending = None
+                self.rotation = {'old_asset': old_symbol, 'asset': symbol, 'payout': payout,
+                                 'old_name': old_name, 'reason': reason}
+                if self._wake is not None:
+                    self._wake.set()
+                return symbol
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                self._note('asset_rotation_unavailable')
+                log.warning('asset rotation deferred for user %s (%s)', self.user_id, type(exc).__name__)
+                return None
 
     def _recovery_decision(self, result: str | None, info: dict) -> Decision | None:
         """Martingale: after a loss that moved the ladder up (step 1 = x2, step 2 = x4), re-enter at once on

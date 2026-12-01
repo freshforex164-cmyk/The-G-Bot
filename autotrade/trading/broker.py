@@ -161,6 +161,16 @@ class PocketOptionBroker:
             raise map_exception(exc) from None
         return {str(k): int(v) for k, v in (data or {}).items() if v is not None}
 
+    async def rotation_market(self) -> tuple[list[dict], dict]:
+        """Read open metadata and payouts on this existing authenticated connection."""
+        try:
+            api = self._need()
+            rows = await api.active_assets()
+            payouts = await api.payouts(timeout=5.0)
+            return rows, payouts
+        except Exception as exc:
+            raise map_exception(exc) from None
+
     async def place(self, asset: str, direction: str, amount: float, expiry_seconds: int) -> str:
         api = self._need()
         try:

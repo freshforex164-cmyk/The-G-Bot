@@ -1,52 +1,28 @@
-import asyncio
+"""Only the private hosted form or manual session may authenticate a user."""
 import unittest
-
+from unittest.mock import AsyncMock
 from autotrade_commands import AutotradeCommands
 
 
-class FakeClient:
-    def __init__(self, states, challenge=None):
-        self.states, self.challenge, self.submitted = list(states), challenge, None
+class LoginMethodTests(unittest.IsolatedAsyncioTestCase):
+    async def test_plaintext_command_never_starts_browser_or_submits_password(self):
+        client = AsyncMock()
+        command = AutotradeCommands.__new__(AutotradeCommands)
+        command.client = client
+        command.reply = AsyncMock()
+        command.login_markup = lambda uid: {}
+        await command._run('at_login', 5, 5, 'user@example.invalid example-password')
+        client.start_handshake.assert_not_awaited()
+        client.submit_handshake_credentials.assert_not_awaited()
+        client.auth_status.assert_not_awaited()
 
-    async def start_handshake(self, uid, force=False):
-        return {"session_id": "s1"}
-
-    async def get_handshake(self, uid, sid):
-        st = self.states.pop(0) if len(self.states) > 1 else self.states[0]
-        return {"state": st, "kinds": ["demo", "real"], "message": "Blocked.", "challenge": self.challenge}
-
-    async def submit_handshake_credentials(self, uid, sid, email, password):
-        self.submitted = (email, password)
-
-
-def make(client):
-    cmd = AutotradeCommands.__new__(AutotradeCommands)
-    cmd.client, cmd.sent = client, []
-
-    async def reply(chat_id, text, markup=None):
-        cmd.sent.append(text)
-    cmd.reply = reply
-    return cmd
-
-
-class AutoLoginTests(unittest.TestCase):
-    def test_success_submits_credentials_and_reports_connected(self):
-        c = FakeClient(["starting", "waiting_for_login", "capturing", "done"])
-        cmd = make(c)
-        asyncio.run(cmd._run_auto_login(1, 1, "a@b.co", "pw", poll=0))
-        self.assertEqual(c.submitted, ("a@b.co", "pw"))
-        self.assertIn("connected", cmd.sent[-1])
-
-    def test_block_points_to_at_session(self):
-        cmd = make(FakeClient(["waiting_for_login", "failed"]))
-        asyncio.run(cmd._run_auto_login(1, 1, "a@b.co", "pw", poll=0))
-        self.assertIn("/at_session", cmd.sent[-1])
-
-    def test_security_check_stops_and_points_to_at_session(self):
-        cmd = make(FakeClient(["waiting_for_login", "waiting_for_login"], challenge="turnstile"))
-        asyncio.run(cmd._run_auto_login(1, 1, "a@b.co", "pw", poll=0))
-        self.assertIn("/at_session", cmd.sent[-1])
-
-
-if __name__ == "__main__":
-    unittest.main()
+    async def test_bare_login_reuses_existing_status_without_starting_browser(self):
+        client = AsyncMock()
+        client.auth_status.return_value = {'demo': {'status': 'active'}}
+        command = AutotradeCommands.__new__(AutotradeCommands)
+        command.client = client
+        command.reply = AsyncMock()
+        command.login_markup = lambda uid: {}
+        await command._run('at_login', 5, 5, '')
+        client.auth_status.assert_awaited_once_with(5)
+        client.start_handshake.assert_not_awaited()

@@ -232,7 +232,9 @@ class TelegramCommandHandler(core.TelegramCommandHandler):
             # A stale cached asset list is not proof that the market is open.
             matches = {}
         payouts = await self._live_payouts()
-        recommended = recommended_symbols(getattr(self.scanner, "pairs", {}), time.time())
+        pairs = getattr(self.scanner, "pairs", {})
+        cache = getattr(self.scanner, "recommendations", None)
+        recommended = cache.update(pairs, time.time()) if cache is not None else recommended_symbols(pairs, time.time())
         buttons = []
         for asset in CATALOG:
             live = matches.get(asset.id)

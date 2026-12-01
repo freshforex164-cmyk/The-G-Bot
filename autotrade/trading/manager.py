@@ -262,6 +262,14 @@ class TradingManager:
         Only these users get trade hand-offs (and no raw signal cards) from GBot."""
         return sorted(u for u, w in self._workers.items() if self.is_running(u) and w.follows_signals)
 
+    def rotations(self) -> dict[str, dict]:
+        return {u: dict(w.rotation) for u, w in self._workers.items()
+                if self.is_running(u) and w.rotation is not None and w.settings.follow_signals}
+
+    def acknowledge_rotation(self, user_id: str, asset: str) -> bool:
+        worker = self._workers.get(user_id)
+        return bool(worker and self.is_running(user_id) and worker.acknowledge_rotation(asset))
+
     async def balance(self, user_id: str, fresh: bool = True) -> dict[str, Any]:
         """Always query the selected user's live account; never fall back to saved balances."""
         s = await self.repo.get_settings(user_id)

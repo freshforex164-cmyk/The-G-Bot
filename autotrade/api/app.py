@@ -135,6 +135,12 @@ class ManualSession(BaseModel):
     ssid: SecretStr = Field(min_length=20, max_length=4096)
 
 
+class RotationAck(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    user_id: str = Field(min_length=1, max_length=128, pattern=r"^tg:[0-9]+$")
+    asset: str = Field(min_length=3, max_length=32, pattern=r"^[A-Za-z0-9_#-]+$")
+
+
 class StopBody(BaseModel):
     model_config = ConfigDict(extra="forbid")
     drain: bool = True
@@ -331,6 +337,14 @@ def create_app(rt: Runtime, auth: Callable[..., Principal] | None = None, *,
     async def active(p: Principal = Depends(service_token)):
         """Who is auto-trading right now (running bots that place GBot signals)."""
         return {"users": rt.manager.active_users()}
+
+    @app.get("/trading/rotations")
+    async def rotations(p: Principal = Depends(service_token)):
+        return {"users": rt.manager.rotations()}
+
+    @app.post("/trading/rotations/ack")
+    async def rotation_ack(body: RotationAck, p: Principal = Depends(service_token)):
+        return {"accepted": rt.manager.acknowledge_rotation(body.user_id, body.asset)}
 
     @app.get("/trading/balance")
     async def balance(fresh: bool = True, p: Principal = Depends(full)):

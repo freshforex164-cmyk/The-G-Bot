@@ -174,16 +174,26 @@ class AutotradeClient:
                     pass
         return ids
 
+    async def rotations(self) -> dict[int, dict]:
+        data = await self._call("GET", "/trading/rotations", None, timeout=5, scope="service")
+        result = {}
+        for uid, change in (data or {}).get("users", {}).items():
+            if isinstance(uid, str) and uid.startswith("tg:") and isinstance(change, dict):
+                try:
+                    result[int(uid[3:])] = change
+                except ValueError:
+                    pass
+        return result
+
+    async def acknowledge_rotation(self, uid: int, asset: str) -> None:
+        await self._call("POST", "/trading/rotations/ack", None,
+                         {"user_id": service_user_id(uid), "asset": asset}, scope="service", timeout=5)
+
     async def start_handshake(self, uid: int | str, *, force: bool = False) -> dict[str, Any]:
         return await self._call("POST", "/auth/handshake", uid, {"force": force}, scope="login", timeout=30)
 
     async def get_handshake(self, uid: int | str, session_id: str) -> dict[str, Any]:
         return await self._call("GET", f"/auth/handshake/{session_id}", uid, scope="login", timeout=15)
-
-    async def submit_handshake_credentials(self, uid: int | str, session_id: str, email: str, password: str) -> None:
-        """Forward email/password to the live sign-in page. Never logged or stored."""
-        await self._call("POST", f"/auth/handshake/{session_id}/credentials", uid,
-                         {"email": email, "password": password}, scope="login", timeout=30)
 
     async def submit_manual_session(self, uid: int | str, kind: str, ssid: str) -> dict[str, Any]:
         """Store a pasted SSID in the user's encrypted vault slot. The value is never logged."""

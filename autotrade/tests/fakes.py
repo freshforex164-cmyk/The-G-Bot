@@ -113,6 +113,10 @@ class FakeBroker:
         self.w.batch_payout_calls = getattr(self.w, "batch_payout_calls", 0) + 1
         return {a: self.w.payouts.get(a, self.w.payout) for a in assets}
 
+    async def rotation_market(self):
+        return ([{'symbol': a, 'is_active': a not in getattr(self.w, 'closed_assets', ())}
+                 for a in self.w.payouts], dict(self.w.payouts))
+
     async def balance(self):
         if self.w.balance_exc is not None:
             raise self.w.balance_exc

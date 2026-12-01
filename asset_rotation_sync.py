@@ -1,0 +1,47 @@
+"""One service-scoped poll synchronizes charts across the two VPS processes."""
+import asyncio
+import logging
+
+log = logging.getLogger('gbot.rotation')
+
+
+async def sync_rotations(client, scanner, subscribers) -> None:
+    changes = await client.rotations()
+    if not changes:
+        return
+    matches = await scanner.refresh_asset_matches()
+    for uid, change in changes.items():
+        subscriber = subscribers.subscribers.get(uid)
+        if subscriber is None or not subscriber.subscribed:
+            continue
+        old, new = change.get('old_asset'), change.get('asset')
+        selected = subscriber.selected_asset
+        if selected == new:
+            # Repeated polls/failed acknowledgements are idempotent, but stale prices never confirm a switch.
+            if scanner.price_for_symbol(new) is not None:
+                await client.acknowledge_rotation(uid, new)
+            continue
+        if selected != old:
+            # A later manual chart choice wins over this automatic request.
+            await client.update_settings(uid, {'symbol_otc': selected})
+            continue
+        candidate = next((a for a in matches.values() if a.symbol == new and a.is_open), None)
+        if candidate is not None:
+            result = await scanner.rotate_asset(uid, old, candidate.catalog_id)
+            if result is not None and result.symbol == new:
+                await client.acknowledge_rotation(uid, new)
+
+
+async def run_rotation_sync(client, scanner, subscribers, stop_event) -> None:
+    while not stop_event.is_set():
+        if client is not None:
+            try:
+                await asyncio.wait_for(sync_rotations(client, scanner, subscribers), timeout=30)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                log.warning('Chart synchronization deferred (%s)', type(exc).__name__)
+        try:
+            await asyncio.wait_for(stop_event.wait(), timeout=2)
+        except TimeoutError:
+            pass

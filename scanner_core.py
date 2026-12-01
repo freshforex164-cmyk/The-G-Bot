@@ -11,6 +11,7 @@ from datetime import datetime, timezone
 from typing import Any
 
 import config
+from asset_recommendations import RecommendationCache
 from broker.pocket_option import CandleHistoryUnavailable, PocketOptionBroker
 from data.candles import Candle, CandleBuilder, CandleDataError, _normalize_broker_timestamp
 from market_assets import CATALOG_BY_ID, MarketAsset, match_runtime_assets
@@ -61,6 +62,7 @@ class SignalScanner:
         self.output = output
         self.asset_matches: dict[str, MarketAsset] = {}
         self.pairs: dict[str, PairScanState] = {}
+        self.recommendations = RecommendationCache()
         self.signals: dict[str, Signal] = {}
         self.unmatched_catalog_names: list[str] = []
         self._tasks: dict[str, asyncio.Task[None]] = {}
@@ -227,6 +229,7 @@ class SignalScanner:
         )
 
     async def _drop_stream(self, symbol: str) -> None:
+        self.recommendations.update(self.pairs, time.time())
         task = self._tasks.pop(symbol, None)
         if task is not None:
             task.cancel()
@@ -320,6 +323,19 @@ class SignalScanner:
                     self.pairs[symbol].asset = asset
                 elif symbol in desired_symbols:
                     await self._ensure_stream(asset)
+
+    async def rotate_asset(self, chat_id: int, old_symbol: str, asset_id: str) -> MarketAsset | None:
+        """Switch only this chat, and immediately release the old chart when nobody else owns it."""
+        subscriber = self.subscribers.subscribers.get(chat_id)
+        if subscriber is None or subscriber.selected_asset != old_symbol:
+            return None
+        asset = await self.select_asset(chat_id, asset_id)
+        if asset is None:
+            return None
+        async with self._reconcile_lock:
+            if old_symbol != asset.symbol and old_symbol not in self._selected_symbols():
+                await self._drop_stream(old_symbol)
+        return asset
 
     async def select_asset(self, chat_id: int, asset_id: str) -> MarketAsset | None:
         """Subscribe the chosen symbol and wait for a fresh tick (2 x 10 s)."""
