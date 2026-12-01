@@ -101,6 +101,10 @@ SESSION_PICK_TEXT = (
     "2. Paste the full SSID starting with 42[\"auth\",...] here.\n"
     "Your message is deleted at once and the session is stored encrypted."
 )
+AUTO_LOGIN_STARTED = ("🔐 Signing in to Pocket Option in the background… this can take up to a minute. "
+                      "Your message with the password was removed from this chat.")
+AUTO_LOGIN_FALLBACK = ("\n\nIf this keeps failing, send /at_session, pick Demo or Real and paste your SSID "
+                       "from a browser where you're logged in.")
 SESSION_WAIT_SECONDS = 600
 SSID_PATTERN = re.compile(r'42\["auth",\s*\{.*\}\]', re.S)
 
@@ -505,6 +509,53 @@ class AutotradeCommands:
             logger.warning("Autotrade %s failed (%s %s).", command, exc.status, exc.code)
             await self.reply(chat_id, error_text(exc))
 
+    _login_tasks: set = set()
+
+    async def _run_auto_login(self, chat_id: int, uid: int, email: str, password: str,
+                              poll: float = 1.0) -> None:
+        """/at_login email password: drive the server sign-in browser in the background, report the result."""
+        c = self.client
+        assert c is not None
+        try:
+            res = await c.start_handshake(uid, force=True)
+            sid = res.get("session_id")
+            if not sid:
+                await self.reply(chat_id, "✅ Your saved Pocket Option session is still valid.")
+                return
+            for _ in range(60):
+                st = await c.get_handshake(uid, sid)
+                if st.get("state") == "waiting_for_login":
+                    break
+                if st.get("state") in ("failed", "timeout", "cancelled"):
+                    await self.reply(chat_id, "⚠️ " + (st.get("message") or "Sign-in failed.") + AUTO_LOGIN_FALLBACK)
+                    return
+                await asyncio.sleep(poll)
+            await c.submit_handshake_credentials(uid, sid, email, password)
+            password = ""
+            for _ in range(180):
+                await asyncio.sleep(poll)
+                st = await c.get_handshake(uid, sid)
+                state = st.get("state")
+                if state == "done":
+                    kinds = ", ".join(k.title() for k in (st.get("kinds") or []))
+                    await self.reply(chat_id, f"✅ Pocket Option connected ({kinds}). Tap 🤖 Start Auto-Trade or send /at_start.")
+                    return
+                if state in ("failed", "timeout", "cancelled"):
+                    await self.reply(chat_id, "⚠️ " + (st.get("message") or "Sign-in failed.") + AUTO_LOGIN_FALLBACK)
+                    return
+                if st.get("challenge"):
+                    await self.reply(chat_id, "⚠️ Pocket Option is showing a security check the server cannot solve."
+                                     + AUTO_LOGIN_FALLBACK)
+                    return
+            await self.reply(chat_id, "⚠️ The sign-in took too long." + AUTO_LOGIN_FALLBACK)
+        except AutotradeError as exc:
+            await self.reply(chat_id, error_text(exc) + AUTO_LOGIN_FALLBACK)
+        except Exception as exc:
+            logger.warning("Automatic login failed (%s).", type(exc).__name__)
+            await self.reply(chat_id, "⚠️ The sign-in could not be completed." + AUTO_LOGIN_FALLBACK)
+        finally:
+            password = ""
+
     async def _run(self, command: str, chat_id: int, uid: int, args: str) -> None:
         c = self.client
         assert c is not None
@@ -513,6 +564,13 @@ class AutotradeCommands:
             await self.reply(chat_id, overview_text(stats) + "\n\nCommands: /at_login /at_start /at_stop "
                              "/at_stats /at_balance /at_set /at_live /at_demo /at_logout")
         elif command == "at_login":
+            parts = args.split(None, 1)
+            if len(parts) == 2 and "@" in parts[0]:
+                await self.reply(chat_id, AUTO_LOGIN_STARTED)
+                task = asyncio.create_task(self._run_auto_login(chat_id, uid, parts[0], parts[1]))
+                self._login_tasks.add(task)
+                task.add_done_callback(self._login_tasks.discard)
+                return
             # Saved session first: a new browser login per /at_login gets the server's IP blocked.
             connected = None
             try:

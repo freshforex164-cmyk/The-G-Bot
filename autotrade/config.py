@@ -79,7 +79,8 @@ class Config:
             block_login_assets=_bool("AUTOTRADE_BLOCK_LOGIN_ASSETS", False),
             block_third_party=_bool("AUTOTRADE_BLOCK_THIRD_PARTY", True),
             broker_web_url=os.environ.get("AUTOTRADE_BROKER_WEB_URL", "").strip() or "https://pocketoption.com",
-            browser_proxy=os.environ.get("AUTOTRADE_BROWSER_PROXY", "").strip(),
+            browser_proxy=(os.environ.get("PROXY_SERVER") or os.environ.get("AUTOTRADE_PROXY_SERVER")
+                           or os.environ.get("AUTOTRADE_BROWSER_PROXY", "")).strip(),
             chromium_new_headless=_bool("AUTOTRADE_CHROMIUM_NEW_HEADLESS", True),
             cabinet_switch_delay=_num("AUTOTRADE_CABINET_SWITCH_DELAY", 3.5),
             handshake_rate=os.environ.get("AUTOTRADE_HANDSHAKE_RATE", "6/600"),

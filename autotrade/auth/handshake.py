@@ -156,6 +156,20 @@ CHALLENGE_HINTS = {
 }
 
 
+# Hides the most common automation markers before any broker script runs (best effort; it does not
+# defeat Cloudflare on flagged datacenter IPs, a residential PROXY_SERVER is still the real fix).
+STEALTH_INIT_SCRIPT = """(() => { try {
+  Object.defineProperty(navigator, 'webdriver', { get: () => undefined });
+  if (!window.chrome) window.chrome = { runtime: {}, app: {}, csi() {}, loadTimes() {} };
+  Object.defineProperty(navigator, 'languages', { get: () => ['en-US', 'en'] });
+  Object.defineProperty(navigator, 'plugins', { get: () => [1, 2, 3, 4, 5] });
+  const q = navigator.permissions && navigator.permissions.query;
+  if (q) navigator.permissions.query = (p) => (p && p.name === 'notifications')
+      ? Promise.resolve({ state: Notification.permission }) : q.call(navigator.permissions, p);
+} catch (e) {} })();"""
+TYPING_DELAY_MS = 60
+
+
 def classify_challenge(sig: dict[str, Any] | None) -> str | None:
     """turnstile | captcha | two_factor | None from CHALLENGE_JS signals. Invisible reCAPTCHA badges (always
     present on some login pages) are not a challenge; only visible challenge widgets count."""
@@ -294,7 +308,7 @@ def _host_in(host: str, hosts: tuple[str, ...]) -> bool:
 
 
 def launch_args(low_memory: bool, single_process: bool = True) -> list[str]:
-    args = ["--disable-blink-features=AutomationControlled"]
+    args = ["--disable-blink-features=AutomationControlled", "--disable-infobars", "--password-store=basic"]
     if low_memory:
         args += list(LOW_MEMORY_ARGS)
         if single_process:
@@ -329,6 +343,17 @@ def should_block(url: str, resource_type: str, *, block_assets: bool, block_thir
     if block_assets and resource_type in BLOCKED_RESOURCE_TYPES:
         return True
     return block_third_party and not _host_in(host, BROKER_HOSTS)
+
+
+async def _type_like_human(field, text: str) -> None:
+    """Key-by-key typing (bot shields score instant value injection); falls back to fill()."""
+    try:
+        await field.click()
+        await field.fill("")
+        typer = getattr(field, "press_sequentially", None) or field.type
+        await typer(text, delay=TYPING_DELAY_MS)
+    except Exception:
+        await field.fill(text)
 
 
 class PlaywrightBackend:
@@ -430,6 +455,10 @@ class PlaywrightBackend:
             viewport=self._vp, device_scale_factor=LOW_MEMORY_DEVICE_SCALE if self._low_memory else DEVICE_SCALE,
             is_mobile=True, has_touch=True, user_agent=MOBILE_UA, locale="en-US", accept_downloads=False,
             service_workers="block")
+        try:
+            await self._context.add_init_script(STEALTH_INIT_SCRIPT)
+        except Exception:
+            log.info("stealth init script could not be installed; continuing")
         await self._context.route("**/*", self._route)
         self._context.on("page", self._attach)
         page = await self._context.new_page()
@@ -677,8 +706,10 @@ class PlaywrightBackend:
             if await emails.count() != 1:
                 raise RuntimeError("Use the broker page to complete this login.")
             try:
-                await emails.fill(email)
-                await password_field.fill(password)
+                await _type_like_human(emails, email)
+                await asyncio.sleep(0.15)
+                await _type_like_human(password_field, password)
+                await asyncio.sleep(0.2)
                 await password_field.press("Enter")
             except Exception:
                 raise RuntimeError("Could not submit the broker login. Use the broker page to continue.") from None

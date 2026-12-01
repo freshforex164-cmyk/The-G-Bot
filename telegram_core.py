@@ -481,6 +481,12 @@ class TelegramCommandHandler:
         parts = text.split(maxsplit=1)
         command = parts[0][1:].split("@", 1)[0].lower()
         args = parts[1] if len(parts) > 1 else ""
+        if command == "at_login" and args.strip() and isinstance(message.get("message_id"), int):
+            # "/at_login email password" holds a password: remove it from the chat before anything else.
+            try:
+                await self.client.delete_message(chat_id, message["message_id"])
+            except Exception:
+                logger.warning("Could not delete a login message.")
         await self._dispatch(command, chat_id, sender_id=sender_id, args=args)
 
     async def _dispatch(
