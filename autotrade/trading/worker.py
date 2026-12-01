@@ -19,7 +19,7 @@ from ..notify import (NullNotifier, Notifier, asset_switched_text, daily_summary
 from ..storage.transient import is_transient
 from ..storage.repo import BalanceRow, BotState, Repository, summarize
 from ..vault.service import TokenVault
-from .broker import BrokerClient, TradeOutcome, account_is_demo
+from .broker import BrokerClient, TradeOutcome, account_is_demo, map_exception
 from .models import DEMO, Decision, TradeRecord, TradingSettings
 from .risk import RiskManager, RiskState
 from .router import display_asset_name, route
@@ -761,7 +761,7 @@ class UserWorker:
         except Exception as exc:
             self.stakes.record(self.settings, "unknown")
             try:
-                await self._repo.update_trade(self.user_id, ref, status="unknown", error=type(exc).__name__)
+                await self._repo.update_trade(self.user_id, ref, status="unknown", error=type(map_exception(exc)).__name__)
             except Exception:
                 log.warning("result persistence interrupted for user %s", self.user_id)
         finally:

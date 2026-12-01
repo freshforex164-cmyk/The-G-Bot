@@ -1,0 +1,456 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="referrer" content="no-referrer">
+<title>Connect Pocket Option</title>
+<!-- async: a slow or blocked telegram.org must never leave this page blank (the script was render-blocking) -->
+<script nonce="{{NONCE}}" id="tgjs" async src="https://telegram.org/js/telegram-web-app.js"></script>
+<style>
+  :root { color-scheme: dark; --bg:#0f1720; --fg:#e8eef4; --muted:#93a4b5; --accent:#2fb37a; --bad:#e5604f; --card:#18232f; }
+  * { box-sizing:border-box; }
+  html, body { height:100%; margin:0; }
+  body { font:14px/1.4 system-ui, sans-serif; background:var(--bg); color:var(--fg); display:flex; flex-direction:column;
+         height:100vh; height:var(--tg-viewport-stable-height, 100dvh); overflow:hidden; overscroll-behavior:none; }
+  header { flex:none; display:flex; align-items:center; gap:8px; padding:6px 10px; padding-top:max(6px, env(safe-area-inset-top));
+           max-width:520px; width:100%; margin:0 auto; min-height:40px; }
+  #site { flex:none; font-size:12px; color:var(--muted); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; max-width:45%; }
+  #msg { flex:1; min-width:0; font-size:13px; color:var(--fg); }
+  #msg.bad { color:var(--bad); } #msg.good { color:var(--accent); }
+  button { padding:7px 12px; border-radius:8px; border:0; background:#2a3b4c; color:var(--fg); font-size:14px; }
+  button.primary { background:var(--accent); color:#06140d; font-weight:600; }
+  /* The stage is exactly the size the remote phone browser is rendered at, so the site fills it edge to edge. */
+  #stage { position:relative; flex:1; width:100%; max-width:520px; margin:0 auto; min-height:0; background:#000; overflow:hidden;
+           touch-action:none; user-select:none; -webkit-user-select:none; -webkit-touch-callout:none; display:none; }
+  #screen { position:absolute; inset:0; width:100%; height:100%; object-fit:fill; pointer-events:none; visibility:hidden; }
+  #screen.ready { visibility:visible; }
+  /* Shown over the stage until the first picture of the broker page arrives: never a bare black screen. */
+  #stageStatus { position:absolute; inset:0; display:flex; flex-direction:column; align-items:center; justify-content:center;
+                 gap:10px; padding:24px; text-align:center; background:var(--bg); z-index:2; touch-action:auto; }
+  #stageStatus p { margin:0; } #stageSub { color:var(--muted); font-size:12px; }
+  #stageActions { display:flex; gap:8px; margin-top:8px; }
+  .spinner { width:34px; height:34px; border-radius:50%; border:3px solid #2a3b4c; border-top-color:var(--accent);
+             animation:spin 0.9s linear infinite; }
+  @keyframes spin { to { transform:rotate(360deg); } }
+  /* A real, native input placed exactly over the field that is focused on the site: the phone's own keyboard,
+     autofill and password manager work in it. Its text is invisible; the site's own field shows the result. */
+  #proxy { position:absolute; left:0; top:0; width:1px; height:1px; opacity:0; border:0; padding:0; margin:0; background:transparent;
+           color:transparent; caret-color:transparent; font-size:16px; pointer-events:none; }
+  #proxy.on { opacity:.01; pointer-events:auto; }
+  #start { margin:auto; text-align:center; padding:24px; max-width:360px; }
+  #start p { color:var(--muted); }
+  #credentials { width:100%; max-width:420px; margin:auto; padding:24px; }
+  #credentials h1 { margin:0 0 24px; font-size:26px; }
+  #credentials label { display:block; margin:16px 0 8px; }
+  #credentials input { width:100%; min-height:46px; border:1px solid var(--muted); border-radius:6px;
+    background:var(--card); color:var(--fg); padding:10px 12px; font:16px system-ui,sans-serif; }
+  .password-field { display:flex; gap:8px; align-items:stretch; }
+  .password-field input { min-width:0; }
+  #credentials button.primary { width:100%; min-height:46px; margin-top:24px; }
+  #credentials p { color:var(--muted); font-size:12px; }
+  #result { width:100%; max-width:420px; margin:auto; padding:24px; text-align:center; }
+  #result h2 { margin:0 0 12px; font-size:22px; }
+  #result h2.good { color:var(--accent); } #result h2.bad { color:var(--bad); }
+  #result p { color:var(--fg); margin:0 0 20px; }
+  #result button { width:100%; min-height:46px; margin-top:10px; }
+  #formError { color:var(--bad); font-size:13px; min-height:18px; margin:12px 0 0; }
+  button:disabled { opacity:.6; }
+  [hidden] { display:none !important; }
+</style>
+</head>
+<body>
+<header>
+  <span id="site" hidden></span>
+  <div id="msg">Connect Pocket Option</div>
+  <button id="cancel" hidden>Cancel</button>
+</header>
+<form id="credentials">
+  <h1>Pocket Option</h1>
+  <label for="email">Email</label>
+  <input id="email" name="email" type="email" autocomplete="username" inputmode="email" maxlength="254" required>
+  <label for="password">Password</label>
+  <div class="password-field">
+    <input id="password" name="password" type="password" autocomplete="current-password" maxlength="256" required>
+    <button id="showPassword" type="button" aria-label="Show password" title="Show password">◉</button>
+  </div>
+  <p id="formError" role="alert"></p>
+  <button class="primary" id="connectBtn" type="submit">Connect account</button>
+  <p>Passwords are used for broker sign-in only and are never saved. Connected sessions are encrypted.</p>
+  <button id="openBroker" type="button">Open broker page</button>
+</form>
+<div id="result" hidden role="status" aria-live="polite">
+  <h2 id="resultTitle"></h2>
+  <p id="resultText"></p>
+  <button class="primary" id="retryBtn" type="button">Try again</button>
+  <button id="forceBtn" type="button" hidden>Sign in again anyway</button>
+  <button id="closeBtn" type="button">Return to Telegram</button>
+</div>
+<div id="start" hidden>
+  <p>Complete any broker verification on this page. Only your connected sessions are saved, encrypted.</p>
+  <button class="primary" id="startBtn">Open Pocket Option login</button>
+</div>
+<div id="stage">
+  <div id="stageStatus" role="status" aria-live="polite">
+    <div class="spinner"></div>
+    <p id="stageText">Opening Pocket Option securely…</p>
+    <p id="stageSub"></p>
+    <div id="stageActions" hidden>
+      <button class="primary" id="stageRetry" type="button">Try again</button>
+      <button id="stageCancel" type="button">Cancel</button>
+    </div>
+  </div>
+  <img id="screen" alt="">
+  <input id="proxy" type="text" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" enterkeyhint="go" aria-label="Pocket Option field">
+</div>
+<script nonce="{{NONCE}}">
+(() => {
+  // Telegram's script loads asynchronously; the page works without it (e.g. opened in a normal browser).
+  let tg = null;
+  function initTg() {
+    if (tg || !(window.Telegram && window.Telegram.WebApp)) return;
+    tg = window.Telegram.WebApp;
+    try { tg.ready(); tg.expand(); } catch (e) {}
+  }
+  initTg();
+  const tgjs = document.getElementById("tgjs");
+  if (tgjs) tgjs.addEventListener("load", initTg);
+  const token = new URLSearchParams(location.hash.slice(1)).get("t");
+  history.replaceState(null, "", location.pathname);           // drop the token from the address bar
+  const $ = (id) => document.getElementById(id);
+  const msg = (t, cls) => { $("msg").textContent = t; $("msg").className = cls || ""; };
+  const base = new URL(".", location.href);
+  const api = (path, opts = {}) => fetch(new URL(path, base), {
+    ...opts, cache: "no-store",
+    headers: { "Authorization": "Bearer " + token, ...(opts.body ? { "Content-Type": "application/json" } : {}) },
+  });
+  const stage = $("stage"), img = $("screen"), proxy = $("proxy");
+  let sid = null, looping = false, lastUrl = null, statusTimer = null;
+  let vw = 390, vh = 844, inputs = [], field = null, boostUntil = 0, lastTap = 0, nullCount = 0;
+  let fieldKey = "", pending = null, sending = false, ended = false, submittedAt = 0, lastNotice = "";
+  let startedAt = 0, startTimer = null, haveFrame = false;
+
+  if (!token) { $("credentials").hidden = true; msg("This link is missing its login code. Send /at_login in Telegram to get a new one.", "bad"); return; }
+  if (location.protocol !== "https:" && !["localhost", "127.0.0.1", "[::1]"].includes(location.hostname)) {
+    $("credentials").hidden = true; msg("A secure HTTPS connection is required.", "bad"); return;
+  }
+
+  // Loading panel over the stage (until the first picture) with elapsed time; after 30 s the user can
+  // retry or cancel instead of watching an endless spinner.
+  function stageStatus(text, sub) {
+    $("stageText").textContent = text; $("stageSub").textContent = sub || ""; $("stageStatus").hidden = false;
+  }
+  function startWatch() {
+    clearInterval(startTimer); startedAt = Date.now(); haveFrame = false; img.classList.remove("ready");
+    $("stageActions").hidden = true; stageStatus("Opening Pocket Option securely…", "This can take up to a minute.");
+    startTimer = setInterval(() => {
+      if (haveFrame || ended) { clearInterval(startTimer); startTimer = null; return; }
+      const s = Math.round((Date.now() - startedAt) / 1000);
+      $("stageSub").textContent = s < 30 ? `This can take up to a minute. (${s}s)` : `Still starting (${s}s). You can wait, try again or cancel.`;
+      if (s >= 30) $("stageActions").hidden = false;
+    }, 1000);
+  }
+  img.addEventListener("load", () => {
+    if (!haveFrame) { haveFrame = true; img.classList.add("ready"); $("stageStatus").hidden = true; }
+  });
+  async function cancelServer() {
+    if (!sid) return; const id = sid; sid = null;
+    await api(`auth/handshake/${id}`, { method: "DELETE" }).catch(() => null);
+  }
+  function stopAll() { ended = true; looping = false; clearInterval(statusTimer); statusTimer = null; blurProxy();
+    clearInterval(startTimer); startTimer = null;
+    $("password").value = ""; proxy.value = ""; pending = null;
+    if (lastUrl) { URL.revokeObjectURL(lastUrl); lastUrl = null; img.removeAttribute("src"); } }
+  // Every outcome ends on a visible panel with a next step, never on an empty screen.
+  function showResult(kind, title, text, retry) {
+    stopAll(); stage.style.display = "none"; $("cancel").hidden = true; $("site").hidden = true;
+    $("credentials").hidden = true; $("start").hidden = true;
+    $("resultTitle").textContent = title; $("resultTitle").className = kind;
+    $("resultText").textContent = text || ""; $("retryBtn").hidden = !retry; $("result").hidden = false;
+    $("forceBtn").hidden = true;
+    msg(kind === "good" ? "Connected" : "Connect Pocket Option", kind === "good" ? "good" : "");
+  }
+  function showForm(error) {
+    $("result").hidden = true; $("start").hidden = true; stage.style.display = "none";
+    $("cancel").hidden = true; $("site").hidden = true; $("credentials").hidden = false;
+    $("connectBtn").disabled = false; $("formError").textContent = error || ""; $("formError").style.color = "";
+    sid = null; ended = false;
+    msg("Connect Pocket Option");
+  }
+  async function errorText(r, fallback) {
+    try { const d = (await r.json()).detail; if (d && typeof d === "object" && d.message) return String(d.message);
+          if (typeof d === "string" && d) return d; } catch (e) {}
+    return fallback;
+  }
+  function expired() { showResult("bad", "Login link expired", "Send /at_login in Telegram to get a new link.", false); }
+  // "Sign in again anyway": the next login replaces the saved sessions (old ones are wiped on success).
+  $("forceBtn").onclick = () => {
+    forceLogin = true; showForm("");
+    $("connectBtn").textContent = "Replace saved session";
+    $("formError").textContent = "Enter your password again. Your old saved session is replaced when this sign-in finishes.";
+    $("formError").style.color = "var(--muted)";
+    setTimeout(() => $(($("email").value ? "password" : "email")).focus(), 50);
+  };
+  $("retryBtn").onclick = async () => { await cancelServer(); showForm(""); };
+  $("stageRetry").onclick = async () => { await cancelServer(); stopAll(); showForm(""); };
+  $("stageCancel").onclick = () => $("cancel").click();
+  $("closeBtn").onclick = () => { if (tg) { try { tg.close(); return; } catch (e) {} } window.close(); };
+  // Page closed mid-login: stop the server's browser now instead of after the full timeout (memory).
+  window.addEventListener("pagehide", () => {
+    if (!sid || ended) return;
+    try { fetch(new URL(`auth/handshake/${sid}`, base), { method: "DELETE", keepalive: true,
+                headers: { "Authorization": "Bearer " + token } }); } catch (e) {}
+  });
+
+  // ---- start ------------------------------------------------------------------------------------
+  let forceLogin = false;
+  async function begin(fullView = false) {
+    $("credentials").hidden = true; $("result").hidden = true; submittedAt = 0; lastNotice = "";
+    $("start").hidden = true; msg("Opening the login page… (this can take ~10 seconds)");
+    stage.style.display = "block";            // so we can measure it: the site is rendered at exactly this size
+    startWatch();
+    let w = Math.round(stage.clientWidth), h = Math.round(stage.clientHeight);
+    // Telegram can report a half-open window first: fall back to the window size (server clamps anyway).
+    if (w < 200) w = Math.min(window.innerWidth || 390, 520);
+    if (h < 200) h = Math.max((window.innerHeight || 844) - 48, 480);
+    let r;
+    try { r = await api("auth/handshake", { method: "POST", body: JSON.stringify({ width: w, height: h, full_view: fullView === true, force: forceLogin }) }); }
+    catch (e) { r = null; }
+    if (r && r.status === 401) { expired(); return false; }
+    if (!r || !r.ok) {
+      const text = r ? await errorText(r, "") : "";
+      showResult("bad", "Could not open Pocket Option", text || "The sign-in page could not be opened right now. Try again in a minute.", true);
+      return false;
+    }
+    const started = await r.json();
+    if (started.reused) {      // saved session still works: no new browser sign-in (avoids broker IP blocks)
+      const kinds = (started.kinds || []).map(k => k === "real" ? "Real" : "Demo").join(" + ");
+      showResult("good", "Already connected", started.verified === false
+        ? "A saved Pocket Option session (" + kinds + ") was found but could not be checked right now. " +
+          "If trading fails, tap Sign in again anyway to replace it."
+        : "Your saved Pocket Option session (" + kinds + ") is reused. " +
+          "No new sign-in was needed. Return to Telegram and tap 🤖 Start Auto-Trade.", false);
+      $("forceBtn").hidden = false;
+      return false;
+    }
+    sid = started.session_id; ended = false;
+    $("cancel").hidden = false;
+    looping = true; loop(); statusTimer = setInterval(refreshStatus, 1500);
+    return true;
+  }
+  $("startBtn").onclick = () => begin(true);
+  $("openBroker").onclick = () => { $("password").value = ""; begin(true); };
+  $("showPassword").onclick = () => {
+    const visible = $("password").type === "password";
+    $("password").type = visible ? "text" : "password";
+    $("showPassword").setAttribute("aria-label", visible ? "Hide password" : "Show password");
+    $("showPassword").title = visible ? "Hide password" : "Show password";
+  };
+  $("email").addEventListener("input", () => $("email").setCustomValidity(""));
+  $("credentials").addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const email = $("email").value.trim();
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+      $("email").setCustomValidity("Enter a valid email address."); $("email").reportValidity(); return;
+    }
+    if (!$("credentials").reportValidity()) return;
+    // Explicit credentials always request a new browser sign-in, never a cached vault session.
+    forceLogin = true;
+    $("result").hidden = true; $("forceBtn").hidden = true;
+    $("resultTitle").textContent = ""; $("resultText").textContent = "";
+    $("site").textContent = ""; submittedAt = 0; lastNotice = "";
+    msg("Connecting Pocket Option…");
+    let payload = JSON.stringify({ email, password: $("password").value });
+    $("password").value = ""; $("password").type = "password"; $("connectBtn").disabled = true;
+    $("formError").textContent = "";
+    try {
+      if (!await begin()) return;
+      msg("Opening Pocket Option securely… (up to a minute)");
+      let status = null;
+      for (let i = 0; i < 90 && !ended; i++) {          // the broker page can be slow to answer
+        const r = await api(`auth/handshake/${sid}`);
+        if (r.status === 401) return expired();
+        if (!r.ok) break;
+        status = await r.json();
+        if (status.state !== "starting") break;
+        await new Promise(resolve => setTimeout(resolve, 1000));
+      }
+      if (ended) return;
+      if (!status || status.state !== "waiting_for_login") {
+        if (status && !["starting", "waiting_for_login"].includes(status.state)) return refreshStatus();
+        await cancelServer();                    // free the server's browser before giving up
+        return showResult("bad", "Pocket Option is not responding", "Try again in a minute.", true);
+      }
+      msg("Signing in…");
+      const r = await api(`auth/handshake/${sid}/credentials`, { method:"POST", body:payload });
+      if (r.status === 401) return expired();
+      if (r.status === 429) {
+        const text = await errorText(r, "Too many sign-in attempts. Wait a few minutes and try again.");
+        const id = sid; sid = null; api(`auth/handshake/${id}`, { method: "DELETE" }).catch(() => null);
+        return showResult("bad", "Please wait", text, true);
+      }
+      if (r.status === 400) {                    // e.g. HTTPS required: nothing to finish below
+        const text = await errorText(r, "Could not submit sign-in.");
+        await cancelServer();
+        return showResult("bad", "Could not sign in", text, true);
+      }
+      if (!r.ok) {
+        const text = await errorText(r, "Could not submit sign-in.") + " You can finish on the Pocket Option page below.";
+        msg(text, "bad"); if (!haveFrame) stageStatus(text, "");
+        return;
+      }
+      submittedAt = Date.now();
+      msg("Sign-in submitted. Complete any verification shown below.");
+    } catch (e) {
+      if (!ended) showResult("bad", "Connection interrupted", "Check your internet connection and try again.", true);
+    }
+    finally { payload = ""; $("connectBtn").disabled = false; }
+  });
+
+  // ---- live view: picture + where the focused input is --------------------------------------------
+  async function loop() {
+    while (looping) {
+      await tick();
+      await new Promise((res) => setTimeout(res, Date.now() < boostUntil ? 120 : 600));
+    }
+  }
+  async function tick() {
+    try {
+      const [s, v] = await Promise.all([api(`auth/handshake/${sid}/screen`), api(`auth/handshake/${sid}/view`)]);
+      if (s.status === 401 || v.status === 401) return expired();
+      if (s.status === 204 || v.status === 204) return;                          // browser still opening
+      if (s.status === 409 || v.status === 409) { refreshStatus(); return; }     // browser already closed
+      if (s.ok) {
+        const blob = await s.blob();
+        if (blob.size && !ended) { const u = URL.createObjectURL(blob); img.src = u; if (lastUrl) URL.revokeObjectURL(lastUrl); lastUrl = u; }
+      }
+      if (v.ok) applyView(await v.json());
+    } catch (e) {}
+  }
+  function applyView(v) {
+    vw = v.width; vh = v.height; inputs = v.inputs || []; field = v.field || null;
+    if (v.host) { $("site").hidden = false; $("site").textContent = "🔒 " + v.host; }
+    // After our sign-in: surface Pocket Option's own feedback (wrong password, verification needed).
+    if (submittedAt && v.notice && v.notice !== lastNotice) { lastNotice = v.notice; msg(v.notice, "bad"); }
+    if (field) { nullCount = 0; placeProxy(field); }
+    else if (++nullCount >= 2 && Date.now() - lastTap > 900) blurProxy();
+  }
+
+  // ---- native input over the focused field -------------------------------------------------------
+  const sx = () => stage.clientWidth / vw, sy = () => stage.clientHeight / vh;
+  function hint(f) {
+    const n = (f.name || "").toLowerCase();
+    if (f.type === "password") return { type: "password", ac: "current-password", mode: "text" };
+    if (f.type === "email" || n.includes("email") || n.includes("login") || n.includes("user")) return { type: "text", ac: "username", mode: "email" };
+    if (f.type === "tel" || n.includes("code") || n.includes("otp")) return { type: "text", ac: "one-time-code", mode: "numeric" };
+    return { type: "text", ac: "off", mode: "text" };
+  }
+  function placeProxy(f) {
+    const h = hint(f), key = [f.type, f.name, Math.round(f.x), Math.round(f.y)].join("|");
+    Object.assign(proxy.style, { left: f.x * sx() + "px", top: f.y * sy() + "px", width: f.w * sx() + "px", height: f.h * sy() + "px" });
+    proxy.classList.add("on");
+    if (key !== fieldKey) {                     // a different field got focus on the site
+      fieldKey = key; proxy.type = h.type; proxy.autocomplete = h.ac; proxy.inputMode = h.mode;
+      proxy.value = f.type === "password" ? "" : (f.value || ""); pending = null;
+    }
+    if (document.activeElement !== proxy && Date.now() - lastTap < 3000) proxy.focus({ preventScroll: true });
+  }
+  function blurProxy() { proxy.classList.remove("on"); fieldKey = ""; if (document.activeElement === proxy) proxy.blur(); }
+
+  async function flush() {
+    if (sending) return; sending = true;
+    try {
+      while (pending !== null && !ended) {
+        const value = pending; pending = null;
+        const r = await postInput({ type: "value", value });
+        if (r && r.status === 401) { expired(); break; }
+      }
+    } finally { sending = false; }
+  }
+  proxy.addEventListener("input", () => { pending = proxy.value.slice(0, 256); boostUntil = Date.now() + 1500; flush(); });
+  proxy.addEventListener("keydown", async (e) => {
+    if (e.key !== "Enter") return;
+    e.preventDefault();
+    while (sending || pending !== null) await new Promise((res) => setTimeout(res, 30));
+    postInput({ type: "key", key: "Enter" }); boostUntil = Date.now() + 3000;
+  });
+
+  const postInput = (ev) => api(`auth/handshake/${sid}/input`, { method: "POST", body: JSON.stringify(ev) }).catch(() => null);
+
+  // ---- touch: tap = tap on the site, drag = scroll the site ---------------------------------------------
+  let down = null, scrollSent = 0, scrollAcc = 0;
+  stage.addEventListener("pointerdown", (e) => {
+    if (!sid || ended) return;
+    if (!$("stageStatus").hidden) return;      // loading panel (and its buttons) is on top: not a tap on the site
+    stage.setPointerCapture(e.pointerId);
+    down = { x: e.clientX, y: e.clientY, lx: e.clientX, ly: e.clientY, moved: false };
+  });
+  stage.addEventListener("pointermove", (e) => {
+    if (!down) return;
+    if (!down.moved && Math.hypot(e.clientX - down.x, e.clientY - down.y) > 8) down.moved = true;
+    if (!down.moved) return;
+    scrollAcc += (down.ly - e.clientY) / sy(); down.lx = e.clientX; down.ly = e.clientY;
+    const now = Date.now();
+    if (now - scrollSent > 90 && Math.abs(scrollAcc) >= 1) {
+      scrollSent = now; const dy = Math.round(scrollAcc); scrollAcc = 0;
+      postInput({ type: "scroll", dy, x: Math.round((e.clientX - stage.getBoundingClientRect().left) / sx()), y: Math.round((e.clientY - stage.getBoundingClientRect().top) / sy()) });
+      boostUntil = now + 800;
+    }
+  });
+  const end = (e) => {
+    if (!down) return; const d = down; down = null; scrollAcc = 0;
+    if (d.moved || e.type === "pointercancel") return;
+    const rect = stage.getBoundingClientRect();
+    const x = Math.round((e.clientX - rect.left) / sx()), y = Math.round((e.clientY - rect.top) / sy());
+    lastTap = Date.now(); boostUntil = lastTap + 2500;
+    // Tapping a text box: focus our native input right now (inside the tap) so the phone keyboard opens at once.
+    const hit = inputs.find((f) => x >= f.x - 4 && x <= f.x + f.w + 4 && y >= f.y - 4 && y <= f.y + f.h + 4);
+    if (hit) { fieldKey = ""; placeProxy(hit); proxy.focus({ preventScroll: true }); }
+    postInput({ type: "click", x, y });
+  };
+  stage.addEventListener("pointerup", end);
+  stage.addEventListener("pointercancel", end);
+
+  // ---- progress ---------------------------------------------------------------------------------------
+  let statusFailures = 0;
+  async function refreshStatus() {
+    if (!sid || ended) return;
+    const r = await api(`auth/handshake/${sid}`).catch(() => null);
+    if (r && r.status === 401) return expired();
+    if (r && r.status === 404) {          // the server restarted (e.g. ran out of memory): the session is gone
+      return showResult("bad", "Sign-in interrupted", "The sign-in server restarted before your login finished. Nothing was saved. Try again.", true);
+    }
+    if (!r || !r.ok) {
+      if (++statusFailures >= 6) showResult("bad", "Sign-in server not responding", "The sign-in server stopped responding. Nothing was saved. Try again in a minute.", true);
+      return;
+    }
+    statusFailures = 0;
+    let s;
+    try { s = await r.json(); } catch (e) { return; }
+    if (s.state === "starting") msg("Opening the login page…");
+    else if (!haveFrame && s.state === "waiting_for_login") stageStatus("Loading the Pocket Option page…", "");
+    else if (s.state === "waiting_for_login") {
+      if (s.hint) msg(s.hint);
+      else if (!submittedAt) msg("Log in as you normally would (email and password, or Google).");
+    }
+    else if (s.state === "capturing") msg("Logged in. Saving your Demo and Real sessions…");
+    else if (s.state === "done") {
+      const kinds = (s.kinds || []).map(k => k === "real" ? "Real" : "Demo").join(" and ") || "Pocket Option";
+      showResult("good", forceLogin ? "Saved session replaced" : "Account connected",
+        `${kinds} account connected and encrypted` + (forceLogin ? " (your old saved session was replaced)" : "") +
+        ". Go back to Telegram and send /at_start — your bot starts in Demo mode.", false);
+      if (tg) setTimeout(() => { try { tg.close(); } catch (e) {} }, 4000);
+    }
+    else if (s.state === "timeout") showResult("bad", "Sign-in timed out", s.message || "Send /at_login for a new link.", false);
+    else if (s.state === "cancelled") showResult("bad", "Sign-in cancelled", "", true);
+    else showResult("bad", "Sign-in failed", s.message || "The sign-in could not be completed. Try again.", true);
+  }
+  $("cancel").onclick = async () => {
+    const id = sid; sid = null;
+    showResult("bad", "Sign-in cancelled", "", true);
+    await api(`auth/handshake/${id}`, { method: "DELETE" }).catch(() => null);
+  };
+})();
+</script>
+</body>
+</html>

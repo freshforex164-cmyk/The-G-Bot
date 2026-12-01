@@ -10,7 +10,7 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass
 
 from ..errors import Disconnected, RateLimited, SessionExpired, VaultError
-from .broker import account_is_demo
+from .broker import account_is_demo, map_exception
 
 
 @dataclass
@@ -86,10 +86,10 @@ class BalancePool:
 
     @staticmethod
     def _is_expiry(exc):
-        return isinstance(exc, Exception) and isinstance(exc, SessionExpired)
+        return isinstance(exc, Exception) and isinstance(map_exception(exc), SessionExpired)
 
     def _note_rate_limit(self, key, exc):
-        mapped = exc if isinstance(exc, Exception) else None
+        mapped = map_exception(exc) if isinstance(exc, Exception) else None
         if isinstance(mapped, RateLimited):
             self.cooldowns[key] = self.clock.monotonic() + max(30.0, float(mapped.retry_after or 0))
 

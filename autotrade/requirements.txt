@@ -1,9 +1,10 @@
 # Dependencies for the VPS autotrade service (install alongside the root project).
 python-dotenv>=1.0,<2
-websockets>=12.0
+binaryoptionstoolsv2==0.2.18
 cryptography>=43
 fastapi>=0.115
 uvicorn[standard]>=0.30
 pydantic>=2.7
 pyjwt>=2.8
+playwright==1.49.0        # same version as the Dockerfile base image, so its Chromium matches
 psycopg[binary,pool]>=3.2

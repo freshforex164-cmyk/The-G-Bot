@@ -100,9 +100,3 @@
 - Added offline regressions for force submission in Chromium, exact timeout, mirror order/exhaustion, cabinet alignment, rate-limit/cancellation handling, proxy verification, challenge detection during capture, and browser cleanup.
 - Verification is offline only: real broker login, Google SSO, VPS deployment, and trade execution were not exercised. The separately reported VPS `OSError` restart loop is NOT resolved by this login-only change.
 - Publication is pending until these tested source changes are committed to GitHub main.
-
-## Stage 1: Legacy Connection & Headless Browser Purge (Completed)
-- Deleted `autotrade/auth/handshake.py`, `autotrade/auth/browser_memory.py`, `autotrade/auth/broker_web.py`, `autotrade/check_sign_in.py`, `autotrade/api/login_page.html`, and `broker/sdk_async.py`.
-- Removed `playwright==1.49.0` and `binaryoptionstoolsv2==0.2.18` from `autotrade/requirements.txt` and `pyproject.toml`; switched `autotrade/Dockerfile` to lightweight `python:3.12-slim` with `websockets>=12.0`.
-- Stripped `/auth/handshake*` and `/login` routes from `autotrade/api/app.py`, removed `HandshakeManager`/`PlaywrightBackend` from `autotrade/runtime.py`, and removed `map_exception` string-heuristic matching from `autotrade/trading/broker.py`.
-- Updated `/at_login` and added `/at_ssid` in `autotrade_commands.py` to route users cleanly to direct SSID ingestion.
