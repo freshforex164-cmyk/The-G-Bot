@@ -91,3 +91,12 @@
 - **Payout Guardrails**: Queries the live broker payout feed/dictionary (`select_next_asset` in `autotrade/trading/router.py`), filters for open assets with payout >= 80%, excludes the triggering asset, and prioritizes highest payouts with Brent Oil OTC (`UKBrent_otc`) and Gold OTC (`XAUUSD_otc`) as tie-breakers.
 - **Notifications & Continuation**: Sends a brief Telegram notification (`🔄 Loss limit reached on [Old Asset]. Switched automatically to [New Asset] (Payout: XX%) to continue trading.`) and immediately persists/resumes scanning on the newly selected asset.
 - **Tests**: Added `autotrade/tests/test_asset_rotation.py` covering Martingale 3-loss rotation, Fixed 2-loss rotation, payout >= 80% filtering, and Telegram alert formatting.
+
+
+## Login credential freshness and bounded navigation (2026-12-01)
+- Explicit email/password submission sets `force: true` before creating the handshake and clears old connection panels, notices, and timestamps. The password remains transient and is cleared from the form.
+- Browser navigation uses a 20-second timeout per site. Transport failures on the configured primary site try `po.cash` and then `po.trade`, without repeating a site; both cabinet URLs follow a successful fallback. Retries do not submit credentials. Rate limits, cancellation, and unrelated browser errors do not rotate.
+- A detected Cloudflare/Turnstile challenge without a proxy ends promptly with `/at_session` guidance, closes the isolated browser, and does not save tokens. Proxy-backed verification remains interactive; no challenge bypass is implemented.
+- Added offline regressions for force submission in Chromium, exact timeout, mirror order/exhaustion, cabinet alignment, rate-limit/cancellation handling, proxy verification, challenge detection during capture, and browser cleanup.
+- Verification is offline only: real broker login, Google SSO, VPS deployment, and trade execution were not exercised. The separately reported VPS `OSError` restart loop is NOT resolved by this login-only change.
+- Publication is pending until these tested source changes are committed to GitHub main.

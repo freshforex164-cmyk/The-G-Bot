@@ -254,6 +254,12 @@
       $("email").setCustomValidity("Enter a valid email address."); $("email").reportValidity(); return;
     }
     if (!$("credentials").reportValidity()) return;
+    // Explicit credentials always request a new browser sign-in, never a cached vault session.
+    forceLogin = true;
+    $("result").hidden = true; $("forceBtn").hidden = true;
+    $("resultTitle").textContent = ""; $("resultText").textContent = "";
+    $("site").textContent = ""; submittedAt = 0; lastNotice = "";
+    msg("Connecting Pocket Option…");
     let payload = JSON.stringify({ email, password: $("password").value });
     $("password").value = ""; $("password").type = "password"; $("connectBtn").disabled = true;
     $("formError").textContent = "";

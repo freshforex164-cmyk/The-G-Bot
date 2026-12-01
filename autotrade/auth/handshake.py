@@ -33,6 +33,9 @@ from .session_state import BROKER_HOSTS, broker_domain, sanitize_browser_session
 
 log = logging.getLogger("autotrade.handshake")
 
+NAVIGATION_TIMEOUT_MS = 20000
+LOGIN_MIRRORS = ("https://po.cash", "https://po.trade")
+
 LOGIN_URL = login_url()   # default site; AUTOTRADE_BROKER_WEB_URL can point at an official mirror
 # which page makes the web app connect as that account type (adjust if the site changes)
 CABINET_URL = {DEMO_KIND: cabinet_urls()["demo"], REAL_KIND: cabinet_urls()["real"]}
@@ -191,6 +194,9 @@ def classify_challenge(sig: dict[str, Any] | None) -> str | None:
 
 ERROR_MESSAGES = {
     "broker_unreachable": "Pocket Option did not respond in time. Try again in a minute.",
+    "cloudflare_no_proxy": "Pocket Option is showing a Cloudflare security check on this server. "
+                           "Connect using /at_session from a browser where you are already signed in. "
+                           "Nothing was saved.",
     "browser_unavailable": "The secure sign-in browser could not start on the server. Try again in a minute.",
     "browser_crashed": "The secure sign-in browser stopped unexpectedly (the server ran short of memory). "
                        "Nothing was saved. Try again in a minute.",
@@ -462,14 +468,64 @@ class PlaywrightBackend:
         await self._context.route("**/*", self._route)
         self._context.on("page", self._attach)
         page = await self._context.new_page()
-        # "commit" returns as soon as the broker answers; slow scripts/ads must not fail the login.
-        await page.goto(self._login_url, wait_until="commit", timeout=60000)
-        self._check_alive()
-        try:
-            await page.wait_for_load_state("domcontentloaded", timeout=30000)
-        except Exception:
-            log.info("broker login page is still loading; continuing")
-        self._check_alive()
+        await self._open_login_page(page)
+
+    def _fail_direct_challenge(self) -> None:
+        # Never bypass a broker security challenge or make users wait for the capture deadline.
+        if self.challenge == "turnstile" and not self._proxy:
+            raise ChallengeBlocked("cloudflare_no_proxy")
+
+    async def _open_login_page(self, page) -> None:
+        targets = [self._login_url]
+        initial = urlparse(self._login_url)
+        if broker_domain(initial.hostname or ""):
+            for base in LOGIN_MIRRORS:
+                target = login_url(base)
+                if target not in targets:
+                    targets.append(target)
+        for index, target in enumerate(targets):
+            try:
+                # Only transport failures rotate sites; never retry credentials or bypass challenges.
+                response = await page.goto(target, wait_until="commit", timeout=NAVIGATION_TIMEOUT_MS)
+                if response is not None and response.status == 429:
+                    raise BrokerRateLimited(_retry_after(getattr(response, "headers", None)))
+                if response is not None and response.status in (403, 451):
+                    await self.detect_challenge()
+                    self._fail_direct_challenge()
+                    if self.challenge != "turnstile":
+                        raise ConnectionError("broker navigation network block")
+            except (asyncio.CancelledError, BrokerRateLimited, ChallengeBlocked):
+                raise
+            except Exception as exc:
+                network = (isinstance(exc, (TimeoutError, ConnectionError))
+                           or "timeout" in type(exc).__name__.lower()
+                           or "net::err_" in str(exc).lower())
+                if not network or index == len(targets) - 1:
+                    raise
+                log.info("broker navigation unavailable at %s; trying next official mirror",
+                         urlparse(target).hostname)
+                continue
+            self._check_alive()
+            self._login_url = target
+            if index:
+                parsed = urlparse(target)
+                self._cabinet_urls = cabinet_urls(f"{parsed.scheme}://{parsed.netloc}")
+            await self.detect_challenge()
+            self._fail_direct_challenge()
+            # Check frequently while scripts load so a newly appearing challenge ends promptly.
+            for _ in range(20):
+                try:
+                    await page.wait_for_load_state("domcontentloaded", timeout=1000)
+                    break
+                except Exception as exc:
+                    if "timeout" not in type(exc).__name__.lower():
+                        raise
+                    await self.detect_challenge()
+                    self._fail_direct_challenge()
+            self._check_alive()
+            await self.detect_challenge()
+            self._fail_direct_challenge()
+            return
 
     async def _route(self, route, request) -> None:
         nav = request.is_navigation_request()
@@ -639,6 +695,7 @@ class PlaywrightBackend:
             if loop.time() - self._challenge_checked >= 2.0:
                 self._challenge_checked = loop.time()
                 await self.detect_challenge()
+                self._fail_direct_challenge()
             remaining = deadline - loop.time()
             if remaining <= 0:
                 cookie = await self._session_cookie()
@@ -1024,7 +1081,7 @@ class HandshakeManager:
                 await backend.open()
             except asyncio.CancelledError:
                 raise
-            except BrokerRateLimited:
+            except (BrokerRateLimited, ChallengeBlocked):
                 raise
             except Exception as exc:
                 name = type(exc).__name__
@@ -1056,8 +1113,9 @@ class HandshakeManager:
             log.warning("handshake browser crashed (likely out of memory)")
             return
         except ChallengeBlocked as exc:
-            s.challenge = exc.challenge
-            s.state, s.error = "timeout", CHALLENGE_ERRORS.get(exc.challenge, "login_timeout")
+            s.challenge = "turnstile" if exc.challenge == "cloudflare_no_proxy" else exc.challenge
+            s.state, s.error = (("failed", "cloudflare_no_proxy") if exc.challenge == "cloudflare_no_proxy"
+                                else ("timeout", CHALLENGE_ERRORS.get(exc.challenge, "login_timeout")))
             log.info("login timed out at a %s step", exc.challenge)
             return
         except TimeoutError:
