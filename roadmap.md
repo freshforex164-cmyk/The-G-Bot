@@ -5,6 +5,6 @@
 
 ## UI-only maintenance
 - [x] Stage 1: Read-only historical pattern recommendations; 51 targeted tests passed; delivered in this stage commit.
-- [ ] Stage 2: Latest-message menus and response flow; test trade/menu regressions and commit to main.
+- [x] Stage 2: Menus move to the newest message when signals or typed commands push them up; 531 tests passed, four database tests skipped.
 - [ ] Live VPS validation (requires operator deployment and Telegram/broker access).
 Strategy/filter changes are outside this UI-only request.

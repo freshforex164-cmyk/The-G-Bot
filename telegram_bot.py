@@ -60,12 +60,30 @@ def keyboard(*rows: list[tuple[str, str]]) -> dict[str, Any]:
 
 
 class TelegramBotClient(core.TelegramBotClient):
+    """Remembers the newest bot message per chat so menus can tell when they were pushed up."""
+
+    def _note_sent(self, chat_id, result):
+        message_id = result.get("message_id") if isinstance(result, Mapping) else None
+        if isinstance(message_id, int):
+            try:
+                seen = self.__dict__.setdefault("last_sent_message_id", {})
+                key = int(chat_id)
+                seen[key] = max(seen.get(key, 0), message_id)
+            except (TypeError, ValueError):
+                pass
+        return result
+
+    async def send_message(self, chat_id, text, **kwargs):
+        return self._note_sent(chat_id, await super().send_message(chat_id, text, **kwargs))
+
     async def send_photo(self, chat_id, photo, caption, *, reply_markup=None):
         payload = {"chat_id": chat_id, "caption": caption, "parse_mode": "HTML",
                    "reply_markup": reply_markup or {}}
         if isinstance(photo, Path):
-            return await asyncio.to_thread(self._upload_photo_sync, photo, payload)
-        return await self.call("sendPhoto", {**payload, "photo": photo})
+            result = await asyncio.to_thread(self._upload_photo_sync, photo, payload)
+        else:
+            result = await self.call("sendPhoto", {**payload, "photo": photo})
+        return self._note_sent(chat_id, result)
 
     def _upload_photo_sync(self, photo, payload):
         """Upload the bundled JPEG; no external asset host or working directory needed."""
@@ -120,6 +138,7 @@ class TelegramCommandHandler(core.TelegramCommandHandler):
         self.admin_ids = configured_admin_ids(self.admin_id)
         self._photo_menus: set[int] = set()
         self._menu_context: dict[int, str] = {}
+        self._last_incoming_message_id: dict[int, int] = {}
 
     @staticmethod
     def _main_keyboard():
@@ -139,8 +158,23 @@ class TelegramCommandHandler(core.TelegramCommandHandler):
         rows = [[(category, f"assetcat:{index}")] for index, category in enumerate(CATEGORIES)]
         return keyboard(*rows, [("Back", "menu:main")])
 
-    async def _render_menu(self, chat_id, text, reply_markup):
+    def _is_menu_at_bottom(self, chat_id, message_id):
+        """True while no signal, reply or user message has arrived below the menu."""
+        sent = getattr(self.client, "last_sent_message_id", None)
+        newest = sent.get(int(chat_id), 0) if isinstance(sent, dict) else 0
+        return max(newest, self._last_incoming_message_id.get(int(chat_id), 0)) <= message_id
+
+    async def _render_menu(self, chat_id, text, reply_markup, *, fresh=False):
         message_id = self.menu_message_ids.get(chat_id)
+        if message_id is not None and (fresh or not self._is_menu_at_bottom(chat_id, message_id)):
+            # The menu was pushed up (signals, replies) or the user typed a command: move it to the bottom.
+            self.menu_message_ids.pop(chat_id, None)
+            self._photo_menus.discard(chat_id)
+            try:
+                await self.client.delete_message(chat_id, message_id)
+            except (TelegramSendError, AttributeError):
+                pass
+            message_id = None
         if message_id is not None:
             try:
                 if chat_id in self._photo_menus:
@@ -224,6 +258,11 @@ class TelegramCommandHandler(core.TelegramCommandHandler):
         return sender_id in self.admin_ids and allowed_chat
 
     async def _handle_update(self, update):
+        incoming = update.get("message")
+        if isinstance(incoming, Mapping) and isinstance(incoming.get("message_id"), int):
+            chat_id = self._update_chat_id(update)
+            if chat_id is not None:
+                self._last_incoming_message_id[int(chat_id)] = incoming["message_id"]
         callback = update.get("callback_query")
         if isinstance(callback, Mapping) and str(callback.get("data", "")).startswith("menu:"):
             callback_id = callback.get("id")
