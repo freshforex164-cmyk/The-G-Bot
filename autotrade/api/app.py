@@ -18,8 +18,6 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, field_validator
 
-from ..auth.browser_memory import container_memory, install_quiet_playwright_handler
-from ..auth.handshake import LoginCooldown
 from ..errors import ReauthRequired, SettingsError
 from .ratelimit import RateLimiter, parse_rate, wait_text
 from ..auth.ssid import is_well_formed
@@ -231,14 +229,12 @@ def create_app(rt: Runtime, auth: Callable[..., Principal] | None = None, *,
 
     @contextlib.asynccontextmanager
     async def lifespan(app: FastAPI):
-        install_quiet_playwright_handler()
         if before_start:
             await before_start()
         if not background:
             try:
                 yield
             finally:
-                await rt.handshakes.shutdown()
                 await rt.manager.shutdown()
                 if after_stop:
                     await after_stop()
@@ -250,7 +246,6 @@ def create_app(rt: Runtime, auth: Callable[..., Principal] | None = None, *,
             yield
         finally:
             health_task.cancel()
-            await rt.handshakes.shutdown()      # close login browsers before anything else
             await rt.manager.shutdown()
             if after_stop:
                 await after_stop()
@@ -272,30 +267,15 @@ def create_app(rt: Runtime, auth: Callable[..., Principal] | None = None, *,
         response = await call_next(request)
         response.headers["Cache-Control"] = "no-store"
         response.headers["X-Content-Type-Options"] = "nosniff"
-        if request.url.path.startswith(("/login", "/auth/handshake")):
+        if request.url.path.startswith("/auth/"):
             response.headers["Referrer-Policy"] = "no-referrer"
         return response
 
     @app.get("/healthz")
     async def healthz() -> dict[str, Any]:
-        return {"ok": True, "feed": rt.feed.status(), "halted": rt.manager.halted,
-                "memory": container_memory()}       # MB numbers only: shows how close the 512 MB cap is
+        return {"ok": True, "feed": rt.feed.status(), "halted": rt.manager.halted}
 
-    @app.get("/login", response_class=HTMLResponse)
-    async def login_page() -> HTMLResponse:
-        """Phone login page (opened from the Telegram bot or your frontend): shows the real Pocket Option
-        mobile site edge to edge and puts a native input over the focused field. The token
-        travels in the URL fragment (#t=...), so it never reaches server or proxy logs."""
-        nonce = secrets.token_urlsafe(16)
-        html = LOGIN_PAGE.read_text(encoding="utf-8").replace("{{NONCE}}", nonce)
-        return HTMLResponse(html, headers={
-            "Content-Security-Policy": (
-                f"default-src 'none'; script-src 'nonce-{nonce}' https://telegram.org; "
-                "connect-src 'self'; img-src blob:; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'"),
-            "Referrer-Policy": "no-referrer",
-        })
 
-    # ---- trading -------------------------------------------------------------------------
     @app.post("/trading/start")
     async def start(p: Principal = Depends(full)):
         try:
@@ -356,110 +336,6 @@ def create_app(rt: Runtime, auth: Callable[..., Principal] | None = None, *,
     async def auth_status(p: Principal = Depends(full)):
         return await rt.vault.status(p.user_id)
 
-    @app.post("/auth/handshake", status_code=201)
-    async def handshake_start(body: HandshakeStart | None = None, p: Principal = Depends(login)):
-        limited(handshake_limit, p.user_id)
-        if not (body and body.force):
-            # Reuse the saved session: every extra browser login from the server's IP risks a broker block.
-            try:
-                reused = await rt.manager.reusable_session(p.user_id)
-            except Exception as exc:
-                log.warning("saved-session check failed: %s", type(exc).__name__)
-                reused = None
-            if reused:
-                return JSONResponse({"reused": True, "state": "done", **reused}, status_code=200)
-        vp = (body.width, body.height) if body and body.width and body.height else None
-        try:
-            s = await rt.handshakes.start(p.user_id, vp, full_view=bool(body and body.full_view),
-                                          replace=bool(body and body.force))
-        except LoginCooldown as exc:
-            raise HTTPException(429, {"error": "broker_cooldown", "message": exc.message,
-                                      "retry_after": int(exc.wait) + 1},
-                                headers={"Retry-After": str(int(exc.wait) + 1)}) from None
-        except RuntimeError:
-            raise HTTPException(503, {"error": "busy", "message": TOO_MANY_LOGINS}) from None
-        except Exception as exc:     # never a blank 500 page
-            log.warning("could not start the sign-in browser: %s", type(exc).__name__)
-            raise HTTPException(503, {"error": "browser_unavailable",
-                                      "message": "The secure sign-in browser could not start. Try again in a minute."}) from None
-        return {"session_id": s.id, "state": s.state}
-
-    def _get(session_id: str, p: Principal):
-        try:
-            return rt.handshakes.get(session_id, p.user_id)
-        except KeyError:
-            raise HTTPException(404, "unknown login session") from None
-
-    @app.get("/auth/handshake/{session_id}")
-    async def handshake_status(session_id: str, p: Principal = Depends(login)):
-        s = _get(session_id, p)
-        return {"session_id": s.id, "state": s.state, "error": s.error, "message": s.message, "kinds": s.kinds,
-                "challenge": s.challenge, "hint": s.hint}
-
-    @app.get("/auth/handshake/{session_id}/screen")
-    async def handshake_screen(session_id: str, p: Principal = Depends(login)):
-        if _get(session_id, p).state == "starting":
-            return Response(status_code=204)      # browser still opening: the page keeps its loading panel
-        try:
-            return Response(await rt.handshakes.screenshot(session_id, p.user_id), media_type="image/jpeg")
-        except Exception:       # not active, navigating or the browser just closed
-            raise HTTPException(409, "login session is not active") from None
-
-    @app.get("/auth/handshake/{session_id}/view")
-    async def handshake_view(session_id: str, p: Principal = Depends(login)):
-        """Phone viewport size + the focused input's position/type, so the page can place a native
-        input over it. Password values are never returned."""
-        if _get(session_id, p).state == "starting":
-            return Response(status_code=204)
-        try:
-            return await rt.handshakes.view(session_id, p.user_id)
-        except Exception:
-            raise HTTPException(409, "login session is not active") from None
-
-    @app.post("/auth/handshake/{session_id}/input", status_code=204)
-    async def handshake_input(session_id: str, ev: InputEvent, p: Principal = Depends(login)):
-        _get(session_id, p)
-        if (ev.type == "click" and (ev.x is None or ev.y is None)) or (ev.type == "text" and not ev.text) \
-                or (ev.type == "key" and not ev.key) or (ev.type == "value" and ev.value is None):
-            raise HTTPException(422, "missing fields for this input type")
-        try:
-            await rt.handshakes.interact(session_id, p.user_id, ev.model_dump(exclude_none=True))
-        except Exception:
-            raise HTTPException(409, "login session is not active") from None
-        return Response(status_code=204)
-
-    @app.post("/auth/handshake/{session_id}/credentials", status_code=204)
-    async def handshake_credentials(session_id: str, body: BrokerCredentials, request: Request,
-                                    p: Principal = Depends(login)):
-        _get(session_id, p)
-        try:
-            limited(credentials_limit, p.user_id)
-        except HTTPException:
-            body.password = SecretStr("")
-            raise
-        # TLS is mandatory outside local tests. Uvicorn accepts forwarded protocol only
-        # from configured proxy IPs; raw forwarded headers are not trusted by default.
-        if not is_secure_request(request, rt.cfg.trust_proxy):
-            body.password = SecretStr("")
-            raise HTTPException(400, {"error": "https_required", "message": "A secure HTTPS connection is required."})
-        try:
-            await rt.handshakes.submit_credentials(session_id, p.user_id, body.email, body.password.get_secret_value())
-        except RuntimeError as exc:
-            # Only our own fixed texts are shown; anything else could echo user input.
-            text = str(exc) if str(exc) in SAFE_SUBMIT_MESSAGES else SUBMIT_FAILED
-            raise HTTPException(409, {"error": "submit_failed", "message": text}) from None
-        except Exception as exc:   # browser crashed/navigated: never a bare 500 page
-            log.warning("credential submission failed: %s", type(exc).__name__)
-            raise HTTPException(409, {"error": "submit_failed", "message": SUBMIT_FAILED}) from None
-        finally:
-            body.password = SecretStr("")
-        return Response(status_code=204)
-
-    @app.delete("/auth/handshake/{session_id}", status_code=204)
-    async def handshake_cancel(session_id: str, p: Principal = Depends(login)):
-        _get(session_id, p)
-        await rt.handshakes.cancel(session_id, p.user_id)
-        return Response(status_code=204)
 
     @app.post("/auth/manual-session")
     async def manual_session(body: ManualSession, p: Principal = Depends(full)):

@@ -9,7 +9,7 @@ from typing import Callable
 from ..clock import Clock
 from ..errors import Disconnected, RateLimited, SessionExpired, VaultError
 from ..storage.repo import Repository
-from ..trading.broker import BrokerClient, account_is_demo, map_exception
+from ..trading.broker import BrokerClient, account_is_demo
 from ..vault.service import TokenVault
 
 log = logging.getLogger("autotrade.health")
@@ -61,7 +61,7 @@ class SessionHealth:
         except (Disconnected, RateLimited, asyncio.TimeoutError) as exc:
             return HealthResult(kind, False, "unreachable", str(exc) or "timeout")
         except Exception as exc:
-            mapped = map_exception(exc)
+            mapped = exc
             if isinstance(mapped, SessionExpired):
                 await self._vault.mark_expired(user_id, kind, str(mapped))
                 return HealthResult(kind, False, "expired", str(mapped))
@@ -84,7 +84,7 @@ class SessionHealth:
             await self._vault.mark_expired(user_id, kind, "token cannot be decrypted")
             return HealthResult(kind, False, "expired", "token cannot be decrypted")
         except Exception as exc:
-            mapped = map_exception(exc)
+            mapped = exc
             if isinstance(mapped, SessionExpired):
                 await self._vault.mark_expired(user_id, kind, str(mapped))
                 return HealthResult(kind, False, "expired", str(mapped))

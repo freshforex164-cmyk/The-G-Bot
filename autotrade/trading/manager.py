@@ -310,9 +310,8 @@ class TradingManager:
                 raw = await asyncio.wait_for(broker.balance(), timeout=10)
         except Exception as exc:
             from ..errors import SessionExpired
-            from .broker import map_exception
             from ..errors import RateLimited
-            mapped = map_exception(exc)
+            mapped = exc
             if isinstance(mapped, SessionExpired):
                 return None, "session_expired"     # the pool closed it, marked it expired and asked for /at_login
             if isinstance(mapped, RateLimited):

@@ -513,28 +513,19 @@ class AutotradeCommands:
             await self.reply(chat_id, overview_text(stats) + "\n\nCommands: /at_login /at_start /at_stop "
                              "/at_stats /at_balance /at_set /at_live /at_demo /at_logout")
         elif command == "at_login":
-            if args:
-                await self.reply(chat_id, "Passwords are not accepted in Telegram. Use your private login link or /at_session.",
-                                 self.login_markup(uid))
-                return
-            # Saved session first: a new browser login per /at_login gets the server's IP blocked.
             connected = None
             try:
                 connected = self.connected_text(await c.auth_status(uid))
-            except Exception:              # status unknown: offer the normal sign-in
+            except Exception:
                 connected = None
             if connected:
                 await self.reply(chat_id, f"✅ Already connected ({connected}). Your saved session is reused, "
                                  "so no new sign-in is needed: tap 🤖 Start Auto-Trade or send /at_start.\n\n"
-                                 "Only if Pocket Option logged you out, sign in again:",
-                                 self.login_markup(uid))
+                                 "To replace your session, paste a fresh SSID with /at_ssid:",
+                                 self.session_markup())
                 return
-            # Inside Telegram as a Mini App when the service is on HTTPS; plain link otherwise (local testing).
-            await self.reply(chat_id, "Tap the button to log in to Pocket Option. The link works for 15 minutes "
-                             "and is only for you, so don't forward it. After logging in, pick an asset with "
-                             "/start and tap 🤖 Start Auto-Trade (or send /at_start).",
-                             self.login_markup(uid))
-        elif command == "at_session":
+            await self.reply(chat_id, SESSION_PICK_TEXT, self.session_markup())
+        elif command in ("at_session", "at_ssid"):
             choice = args.lower()
             if choice in ("demo", "real"):
                 self.pending_session[uid] = (choice, time.monotonic() + SESSION_WAIT_SECONDS)
