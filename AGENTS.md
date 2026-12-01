@@ -12,4 +12,5 @@
 - Classify only completed candles using ATR-normalized balance, structure breaks, and drift; consolidation cannot emit, and the final signal gate enforces regime-specific setups without changing candle timing.
 
 - Bundle the welcome JPEG relative to the Telegram module and upload it with multipart sendPhoto; retain HTTPS overrides and text fallback so VPS deployment needs no external asset host.
+- Keep asset recommendations in a read-only presentation module using existing recent closed-candle history; missing evidence earns no badge and recommendations never influence strategy or execution.
 - Serialize recovery sequences, verify mode admission using the selected account's live balance, and attach result tracking before acknowledgement persistence; unrelated signals and database interruptions must not duplicate orders.

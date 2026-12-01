@@ -6,6 +6,7 @@ import html
 import logging
 import os
 import json
+import time
 from pathlib import Path
 import urllib.error
 import urllib.request
@@ -14,6 +15,7 @@ from collections.abc import Mapping
 from typing import Any
 
 import telegram_core as core
+from asset_recommendations import recommended_symbols
 from autotrade_commands import ALL_COMMANDS, AUTOTRADE_ADMIN_COMMANDS
 from market_assets import CATALOG, CATEGORIES
 from notifications import TelegramSendError
@@ -196,6 +198,7 @@ class TelegramCommandHandler(core.TelegramCommandHandler):
             # A stale cached asset list is not proof that the market is open.
             matches = {}
         payouts = await self._live_payouts()
+        recommended = recommended_symbols(getattr(self.scanner, "pairs", {}), time.time())
         buttons = []
         for asset in CATALOG:
             live = matches.get(asset.id)
@@ -205,10 +208,15 @@ class TelegramCommandHandler(core.TelegramCommandHandler):
             if payout is not None and payout <= 0:
                 continue
             label = asset.name + (f" · {payout:g}%" if payout is not None else "")
+            if live.symbol in recommended:
+                label = "💎 " + label
             buttons.append((label, f"asset:{asset.id}"))
         rows = [buttons[i:i + 2] for i in range(0, len(buttons), 2)]
         rows.append([("Back", "assetback")])
         text = f"{notice}<b>{html.escape(category)}</b>" + (" — choose an asset:" if buttons else " — no available assets.")
+        if any(live.symbol in recommended and live.is_open and live.category == category
+               and payouts.get(live.symbol, 1) > 0 for live in matches.values()):
+            text += "\n💎 Recommended · cleaner recent patterns, not a guarantee."
         await self._render_menu(chat_id, text, keyboard(*rows))
 
     def _is_admin(self, sender_id, chat_id):
