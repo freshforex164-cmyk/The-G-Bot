@@ -9,6 +9,7 @@ instead of a new browser sign-in. The only way to connect is the secure email/pa
 from __future__ import annotations
 
 import asyncio
+import html
 import logging
 import math
 import re
@@ -330,33 +331,33 @@ class AutotradeCommands:
     async def execute_auto_login(self, chat_id: int, uid: int, email: str, password: str) -> None:
         """Call autotrade backend to capture dual tokens via UndetectedChromeBackend."""
         assert self.client is not None
-        await self.reply(chat_id, "⏳ Connecting to Pocket Option... this takes ~20–40 seconds")
+        await self.login_reply(chat_id, "⏳ Connecting to Pocket Option... this takes ~20–40 seconds")
         try:
             result = await self.client.auto_login(uid, email, password)
         except AutotradeError as exc:
             logger.warning("Auto-login failed (%s %s).", exc.status, exc.code)
             if exc.code == "challenge_blocked" or "challenge" in str(exc.message).lower() or "cloudflare" in str(exc.message).lower():
-                await self.reply(
+                await self.login_reply(
                     chat_id,
                     "⚠️ <b>Security Check Detected</b>\n\n"
                     "Cloudflare or reCAPTCHA verification blocked automated login from the server.\n\n"
                     "Please connect your account manually using <b>/at_ssid</b> (or /at_session) by pasting your session token.",
                 )
             elif exc.code == "invalid_credentials" or exc.status == 401:
-                await self.reply(
+                await self.login_reply(
                     chat_id,
                     "❌ <b>Login Failed</b>: Invalid Pocket Option email or password.\n"
                     "Please check your credentials and try /at_login again.",
                 )
             elif exc.code == "login_timeout":
-                await self.reply(
+                await self.login_reply(
                     chat_id,
                     "⏳ <b>Login Timed Out</b>: Pocket Option did not respond within 75 seconds.\n"
                     "Please try /at_login again or use manual session connection with <b>/at_ssid</b>.",
                 )
             else:
-                msg = exc.message or "Could not complete automated login."
-                await self.reply(
+                msg = html.escape(exc.message or "Could not complete automated login.", quote=False)
+                await self.login_reply(
                     chat_id,
                     f"❌ <b>Login Error</b>: {msg}\n\n"
                     "Please connect manually with <b>/at_ssid</b> (or /at_session).",
@@ -367,10 +368,10 @@ class AutotradeCommands:
 
         note = ("Pocket Option verified both accounts." if result.get("connected") else
                 "Sessions saved in vault; connection will be verified before placing trades.")
-        await self.reply(
+        await self.login_reply(
             chat_id,
             f"✅ <b>Pocket Option Connected!</b>\n\n"
-            f"Both Demo and Real sessions are connected. {note}\n\n"
+            f"Demo and Real sessions are saved. {note}\n\n"
             f"Start trading with 🤖 <b>Auto Trade</b> in /start or send <b>/at_start</b>.",
         )
 
@@ -427,25 +428,11 @@ class AutotradeCommands:
 
     def login_markup(self, uid: int) -> dict[str, Any]:
         assert self.client is not None
-        link = ""
-        getter = getattr(self.client, "login_link", None)
-        if callable(getter):
-            try:
-                res = getter(uid)
-                if isinstance(res, str):
-                    link = res
-            except Exception:
-                link = ""
-        button: dict[str, Any] = (
-            {"text": "Log in to Pocket Option", "web_app": {"url": link}} if link.startswith("https://")
-            else {"text": "Log in to Pocket Option", "url": link}
-        )
-        return {
-            "inline_keyboard": [
-                [button],
-                [{"text": "🔑 Auto Login (Email & Password)", "callback_data": "at:autologin"}],
-            ]
-        }
+        # Never expose a server-local login URL to a phone. Keep the tested label.
+        return {"inline_keyboard": [
+            [{"text": "🔑 Auto Login (Email & Password)", "callback_data": "at:autologin"}],
+            [{"text": "Log in to Pocket Option", "callback_data": "at:autologin"}],
+        ]}
 
     @staticmethod
     def stake_rows(current: Any = None) -> list[list[dict[str, str]]]:
@@ -563,6 +550,17 @@ class AutotradeCommands:
     async def reply(self, chat_id: int, text: str, markup: dict[str, Any] | None = None) -> None:
         await self._send(chat_id, text, reply_markup=markup)
 
+    async def login_reply(self, chat_id: int, text: str, markup: dict[str, Any] | None = None) -> None:
+        await self._send(chat_id, text, reply_markup=markup, parse_mode="HTML")
+
+    async def prompt_login(self, chat_id: int, uid: int) -> None:
+        self.pending_session.pop(uid, None)
+        self.pending_login[uid] = {"step": "email", "expires": time.monotonic() + 300}
+        await self.login_reply(chat_id,
+            "🔑 <b>Pocket Option Auto-Login</b>\n\n"
+            "Please enter your Pocket Option account <b>email address</b>:\n\n"
+            "<i>(Or send /cancel to stop, or use /at_ssid to paste your session directly)</i>")
+
     async def handle(self, command: str, chat_id: int, sender_id: int | None, args: str = "",
                      *, is_admin: bool = False) -> None:
         if command == "at_ssid":
@@ -579,7 +577,10 @@ class AutotradeCommands:
             await self._run(command, chat_id, int(sender_id), args.strip())
         except AutotradeError as exc:
             logger.warning("Autotrade %s failed (%s %s).", command, exc.status, exc.code)
-            await self.reply(chat_id, error_text(exc))
+            if command == "at_login":
+                await self.login_reply(chat_id, html.escape(error_text(exc), quote=False))
+            else:
+                await self.reply(chat_id, error_text(exc))
 
     async def _run(self, command: str, chat_id: int, uid: int, args: str) -> None:
         c = self.client
@@ -589,6 +590,9 @@ class AutotradeCommands:
             await self.reply(chat_id, overview_text(stats) + "\n\nCommands: /at_login /at_start /at_stop "
                              "/at_stats /at_balance /at_set /at_live /at_demo /at_logout")
         elif command == "at_login":
+            if args == "prompt":
+                await self.prompt_login(chat_id, uid)
+                return
             if args:
                 parts = args.split(maxsplit=1)
                 if len(parts) == 2:
@@ -599,7 +603,7 @@ class AutotradeCommands:
                 email = parts[0].strip()
                 if re.match(r"^[^\s@]+@[^\s@]+\.[^\s@]+$", email):
                     self.pending_login[uid] = {"step": "password", "email": email, "expires": time.monotonic() + 300}
-                    await self.reply(
+                    await self.login_reply(
                         chat_id,
                         "🔒 Please enter your Pocket Option <b>password</b>:\n\n"
                         "<i>⚠️ Your password message will be deleted immediately for security.</i>",
@@ -612,7 +616,7 @@ class AutotradeCommands:
             except Exception:              # status unknown: offer the normal sign-in
                 connected = None
             if connected:
-                await self.reply(
+                await self.login_reply(
                     chat_id,
                     f"✅ Already connected ({connected}). Your saved session is reused, "
                     "so no new sign-in is needed: tap 🤖 Start Auto-Trade or send /at_start.\n\n"
@@ -622,7 +626,7 @@ class AutotradeCommands:
                 return
 
             self.pending_login[uid] = {"step": "email", "expires": time.monotonic() + 300}
-            await self.reply(
+            await self.login_reply(
                 chat_id,
                 "🔑 <b>Pocket Option Auto-Login</b>\n\n"
                 "Please enter your Pocket Option account <b>email address</b>:\n\n"

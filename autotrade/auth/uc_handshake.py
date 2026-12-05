@@ -2,10 +2,10 @@
 
 Modeled on A11ksa/API-Pocket-Option and hardened for headless Ubuntu 22.04 VPS execution:
 - Headed execution inside virtual framebuffer (Xvfb via pyvirtualdisplay) avoiding --headless detection
-- Isolated per-user profile directories under data/chrome_profiles/{user_id}
+- Fresh, isolated per-attempt profile directories under data/chrome_profiles/{user_id}
 - Sniffing CDP performance logs for 42["auth",{...}] frames with uid > 0 validation
 - 3.5s cabinet switch delay to capture both Demo and Real SSIDs in a single session
-- Fallback to po_session cookie if WebSocket frames time out
+- Missing account slot derivation follows actual cabinet capture in the service
 - Async capture wrapped in asyncio.to_thread with hard 75s timeout and guaranteed process cleanup
 """
 from __future__ import annotations
@@ -16,13 +16,15 @@ import logging
 import os
 import re
 import signal
+import shutil
+import threading
+import uuid
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
-from urllib.parse import unquote
 
-from .ssid import DEMO_KIND, KINDS, REAL_KIND, build_ssid, parse_ssid
+from .ssid import DEMO_KIND, KINDS, REAL_KIND, parse_ssid
 
 logger = logging.getLogger("autotrade.uc_handshake")
 
@@ -33,6 +35,15 @@ CABINET_URLS = {
     REAL_KIND: "https://pocketoption.com/en/cabinet/quick-high-low/",
 }
 CAPTURE_TIMEOUT = 75.0
+_BROWSER_LOCK = threading.Lock()
+
+
+def _find_browser_binary() -> str | None:
+    for name in ("google-chrome", "google-chrome-stable", "chromium-browser", "chromium"):
+        path = shutil.which(name)
+        if path:
+            return path
+    return None
 
 
 @dataclass
@@ -75,8 +86,13 @@ def _kill_orphaned_chrome_processes(profile_dir: Path) -> None:
         for proc in psutil.process_iter(["pid", "name", "cmdline"]):
             try:
                 cmd = " ".join(proc.info.get("cmdline") or [])
-                if profile_str in cmd:
-                    os.kill(proc.info["pid"], signal.SIGKILL)
+                if profile_str in cmd and proc.pid != os.getpid():
+                    for child in proc.children(recursive=True):
+                        try:
+                            child.kill()
+                        except (psutil.NoSuchProcess, psutil.AccessDenied):
+                            pass
+                    proc.kill()
             except (psutil.NoSuchProcess, psutil.AccessDenied, ProcessLookupError):
                 pass
     except ImportError:
@@ -94,26 +110,50 @@ class UndetectedChromeBackend:
         switch_delay: float = CABINET_SWITCH_DELAY,
         timeout: float = CAPTURE_TIMEOUT,
     ) -> None:
-        self.login_url = login_url or os.environ.get("AUTOTRADE_BROKER_WEB_URL", "").rstrip("/") + "/en/login/" if os.environ.get("AUTOTRADE_BROKER_WEB_URL") else DEFAULT_LOGIN_URL
-        self.cabinet_urls = cabinet_urls or CABINET_URLS
+        base = os.environ.get("AUTOTRADE_BROKER_WEB_URL", "").rstrip("/")
+        self.login_url = login_url or (base + "/en/login/" if base else DEFAULT_LOGIN_URL)
+        self.cabinet_urls = cabinet_urls or {
+            kind: url.replace("https://pocketoption.com", base or "https://pocketoption.com", 1)
+            for kind, url in CABINET_URLS.items()
+        }
         self.switch_delay = switch_delay
         self.timeout = timeout
 
     async def capture(self, user_id: str | int, email: str, password: str) -> HandshakeResult:
         """Run the automated login in a background worker thread with a hard timeout."""
+        cancelled = threading.Event()
+        profile_dir = Path("data/chrome_profiles") / _clean_user_id(user_id) / uuid.uuid4().hex
         try:
             return await asyncio.wait_for(
-                asyncio.to_thread(self._sync_capture, str(user_id), str(email), str(password)),
+                asyncio.to_thread(self._serialized_capture, str(user_id), str(email), str(password), cancelled, profile_dir),
                 timeout=self.timeout,
             )
         except asyncio.TimeoutError:
-            logger.warning("UndetectedChromeBackend.capture timed out after %ss for user %s", self.timeout, user_id)
+            cancelled.set()
+            _kill_orphaned_chrome_processes(profile_dir)
+            logger.warning("Browser capture timed out for user %s", user_id)
             return HandshakeResult(success=False, error="login_timeout")
+        except asyncio.CancelledError:
+            cancelled.set()
+            _kill_orphaned_chrome_processes(profile_dir)
+            raise
         except Exception as exc:
-            logger.error("UndetectedChromeBackend.capture unhandled exception: %s", exc)
+            logger.error("Browser capture failed (%s)", type(exc).__name__)
             return HandshakeResult(success=False, error="browser_crashed")
 
-    def _sync_capture(self, user_id: str, email: str, password: str) -> HandshakeResult:
+    def _serialized_capture(self, user_id, email, password, cancelled, profile_dir):
+        # Display.start changes process DISPLAY; never overlap display/profile owners.
+        while not _BROWSER_LOCK.acquire(timeout=0.1):
+            if cancelled.is_set():
+                return HandshakeResult(success=False, error="login_timeout")
+        try:
+            if cancelled.is_set():
+                return HandshakeResult(success=False, error="login_timeout")
+            return self._sync_capture(user_id, email, password, cancelled, profile_dir)
+        finally:
+            _BROWSER_LOCK.release()
+
+    def _sync_capture(self, user_id: str, email: str, password: str, cancelled: threading.Event | None = None, profile_dir: Path | None = None) -> HandshakeResult:
         """Synchronous Selenium/UC execution running on a dedicated worker thread."""
         try:
             import undetected_chromedriver as uc
@@ -126,24 +166,31 @@ class UndetectedChromeBackend:
                 error="missing_dependencies",
             )
 
+        cancelled = cancelled or threading.Event()
+        binary = _find_browser_binary()
+        if not binary:
+            return HandshakeResult(success=False, error="browser_missing")
         clean_id = _clean_user_id(user_id)
-        profile_dir = Path("data/chrome_profiles") / clean_id
+        profile_dir = profile_dir or Path("data/chrome_profiles") / clean_id / uuid.uuid4().hex
         profile_dir.mkdir(parents=True, exist_ok=True)
         _cleanup_profile_locks(profile_dir)
 
         display = None
         driver = None
         frames: dict[str, str] = {}
-        derived: list[str] = []
 
         try:
-            # 1. Virtual Framebuffer (Xvfb) for headed mode on VPS
-            try:
-                from pyvirtualdisplay import Display
-                display = Display(visible=0, size=(1366, 768))
-                display.start()
-            except Exception as exc:
-                logger.warning("pyvirtualdisplay Display failed to start (headed display may be used): %s", exc)
+            # Reuse an operator-provided display; otherwise own an isolated Xvfb.
+            if not os.environ.get("DISPLAY"):
+                try:
+                    from pyvirtualdisplay import Display
+                    display = Display(visible=0, size=(1366, 768))
+                    display.start()
+                except Exception as exc:
+                    logger.warning("Virtual display unavailable (%s)", type(exc).__name__)
+                    return HandshakeResult(success=False, error="display_unavailable")
+            if cancelled.is_set():
+                return HandshakeResult(success=False, error="login_timeout")
 
             # 2. Chrome Options & Capabilities
             options = uc.ChromeOptions()
@@ -161,14 +208,16 @@ class UndetectedChromeBackend:
                 options.add_argument(f"--proxy-server={proxy}")
 
             # 3. Launch Chrome Driver
-            driver = uc.Chrome(options=options)
+            driver = uc.Chrome(options=options, browser_executable_path=binary)
+            if cancelled.is_set():
+                return HandshakeResult(success=False, error="login_timeout")
             driver.set_page_load_timeout(35)
 
             # 4. Navigate to Login Page
             driver.get(self.login_url)
             time.sleep(2.0)
 
-            # 5. Check if already authenticated via persistent profile cookies
+            # 5. Read frames from this fresh attempt; never reuse another account's cookies
             self._extract_frames_from_perf(driver, frames)
             if frames:
                 logger.info("Found existing session frames in profile for user %s", user_id)
@@ -243,7 +292,7 @@ class UndetectedChromeBackend:
 
                     # 8. Post-submit wait and error detection
                     deadline = time.time() + 25.0
-                    while time.time() < deadline:
+                    while time.time() < deadline and not cancelled.is_set():
                         time.sleep(1.0)
                         self._extract_frames_from_perf(driver, frames)
                         if frames:
@@ -252,7 +301,7 @@ class UndetectedChromeBackend:
                         # Check for visible error feedback
                         err_text = self._check_form_errors(driver, By)
                         if err_text:
-                            logger.info("Broker reported login error: %s", err_text)
+                            logger.info("Broker rejected login credentials.")
                             return HandshakeResult(success=False, error="invalid_credentials")
 
                         # Check for challenges appearing post-submit
@@ -269,11 +318,15 @@ class UndetectedChromeBackend:
                 have_kind = next(iter(frames))
                 other_kind = REAL_KIND if have_kind == DEMO_KIND else DEMO_KIND
                 if other_kind not in frames and other_kind in self.cabinet_urls:
-                    time.sleep(self.switch_delay)
                     try:
+                        if cancelled.is_set():
+                            return HandshakeResult(success=False, error="login_timeout")
                         driver.get(self.cabinet_urls[other_kind])
+                        # Let the switched cabinet initialize its own account socket first.
+                        if cancelled.wait(self.switch_delay):
+                            return HandshakeResult(success=False, error="login_timeout")
                         switch_deadline = time.time() + 15.0
-                        while time.time() < switch_deadline:
+                        while time.time() < switch_deadline and not cancelled.is_set():
                             time.sleep(0.5)
                             self._extract_frames_from_perf(driver, frames)
                             if other_kind in frames:
@@ -281,26 +334,12 @@ class UndetectedChromeBackend:
                     except Exception as exc:
                         logger.warning("Could not switch to %s cabinet: %s", other_kind, exc)
 
-            # 10. po_session Cookie Fallback if WebSocket frames missing
+            # 10. Keep browser cookies encrypted with captured tokens, never invent uid=0 tokens
             cookies = []
             try:
                 cookies = driver.get_cookies()
             except Exception:
                 pass
-
-            if not frames or len(frames) < 2:
-                po_cookie = None
-                for c in cookies:
-                    if c.get("name") == "po_session" and c.get("value"):
-                        po_cookie = unquote(c["value"]) if "%" in c["value"] else c["value"]
-                        break
-                if po_cookie:
-                    if DEMO_KIND not in frames:
-                        frames[DEMO_KIND] = build_ssid(po_cookie, DEMO_KIND)
-                        derived.append(DEMO_KIND)
-                    if REAL_KIND not in frames:
-                        frames[REAL_KIND] = build_ssid(po_cookie, REAL_KIND)
-                        derived.append(REAL_KIND)
 
             if not frames:
                 challenge = self._detect_challenge(driver)
@@ -308,11 +347,13 @@ class UndetectedChromeBackend:
                     return HandshakeResult(success=False, error="challenge_blocked", challenge=challenge)
                 return HandshakeResult(success=False, error="capture_failed")
 
-            # Collect browser session state
-            method = "cookie" if derived and len(derived) == len(frames) else "websocket"
+            if cancelled.is_set():
+                return HandshakeResult(success=False, error="login_timeout")
+            # Derivation is explicit service fallback, never mislabeled as broker capture.
+            method = "websocket"
             meta = {
                 "method": method,
-                "derived": bool(derived),
+                "derived": False,
                 "_browser_session": {"cookies": cookies},
             }
             return HandshakeResult(success=True, tokens=frames, meta=meta)
@@ -329,8 +370,9 @@ class UndetectedChromeBackend:
                     display.stop()
                 except Exception:
                     pass
-            _cleanup_profile_locks(profile_dir)
             _kill_orphaned_chrome_processes(profile_dir)
+            _cleanup_profile_locks(profile_dir)
+            shutil.rmtree(profile_dir, ignore_errors=True)
 
     def _extract_frames_from_perf(self, driver, frames: dict[str, str]) -> None:
         """Parse Chrome DevTools Protocol performance logs for 42['auth',{...}] packets."""

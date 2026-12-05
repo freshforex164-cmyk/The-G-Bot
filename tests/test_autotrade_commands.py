@@ -197,10 +197,13 @@ class AutotradeCommandTests(unittest.IsolatedAsyncioTestCase):
         await self.send("/at_stats")
         self.assertIn("can't be reached", self.chat.last())
 
-    async def test_login_sends_a_telegram_web_app_button(self):
+    async def test_login_sends_email_prompt_callback_buttons(self):
         await self.send("/at_login")
         markup = self.chat.sent[-1][2]
-        self.assertEqual(markup["inline_keyboard"][0][0]["web_app"]["url"], "https://trade.example/login#t=abc")
+        for row in markup["inline_keyboard"][:2]:
+            self.assertEqual(row[0]["callback_data"], "at:autologin")
+            self.assertNotIn("url", row[0])
+            self.assertNotIn("web_app", row[0])
 
     async def test_login_reuses_a_saved_session_instead_of_a_new_sign_in(self):
         self.service.sessions = {"demo": {"status": "active"}, "real": {"status": "active"}}
@@ -208,7 +211,7 @@ class AutotradeCommandTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Already connected (Demo ✅ · Real ✅)", self.chat.last())
         rows = self.chat.sent[-1][2]["inline_keyboard"]
         texts = [b["text"] for row in rows for b in row]
-        self.assertEqual(rows[0][0]["text"], "Log in to Pocket Option")
+        self.assertIn("Log in to Pocket Option", texts)
         self.assertFalse(any("SSID" in t for t in texts))
 
     async def test_login_menu_has_no_direct_ssid_option(self):

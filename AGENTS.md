@@ -16,3 +16,6 @@
 - Serialize recovery sequences, verify mode admission using the selected account's live balance, and attach result tracking before acknowledgement persistence; unrelated signals and database interruptions must not duplicate orders.
 
 - Keep login mirror retries limited to navigation transport failures; explicit credentials force fresh handshakes, and direct Cloudflare challenges stop with manual-session guidance to avoid cached-login bypass and idle browsers.
+
+- Route credential login callbacks directly to the private email FSM; preserve HTML only for explicit login replies, because account checks and menu locks must not hide reconnect prompts.
+- Keep browser capture serialized and profile-scoped with cancellation cleanup; verify account flags before vault writes, because virtual displays and persistent profiles cannot safely overlap.

@@ -5,7 +5,7 @@ import asyncio
 import logging
 from typing import Any
 
-from .ssid import DEMO_KIND, REAL_KIND, parse_ssid, with_kind
+from .ssid import DEMO_KIND, REAL_KIND, parse_ssid, with_kind, account_kind
 from .uc_handshake import UndetectedChromeBackend, HandshakeResult
 
 logger = logging.getLogger("autotrade.uc_service")
@@ -81,6 +81,10 @@ async def execute_auto_login(
         )
 
     tokens = dict(result.tokens or {})
+    captured = set(tokens)
+    for kind, raw in tokens.items():
+        if kind not in (DEMO_KIND, REAL_KIND) or account_kind(raw) != kind:
+            raise AutoLoginError(422, "malformed_tokens", "Captured session does not match its account slot. Please use /at_ssid.")
     # If one slot was captured with uid > 0, derive the other slot if missing
     if DEMO_KIND in tokens and REAL_KIND not in tokens:
         derived = with_kind(tokens[DEMO_KIND], REAL_KIND)
@@ -125,8 +129,8 @@ async def execute_auto_login(
 
     # Store into TokenVault using existing schema without migrations
     browser_session = (result.meta or {}).get("_browser_session")
-    meta_demo = {"method": "auto_login", "derived": result.meta.get("derived", False)}
-    meta_real = {"method": "auto_login", "derived": result.meta.get("derived", False)}
+    meta_demo = {"method": "auto_login", "derived": DEMO_KIND not in captured or result.meta.get("derived", False)}
+    meta_real = {"method": "auto_login", "derived": REAL_KIND not in captured or result.meta.get("derived", False)}
 
     await vault.store(user_id, DEMO_KIND, demo_raw, meta_demo, browser_session=browser_session)
     await vault.store(user_id, REAL_KIND, real_raw, meta_real, browser_session=browser_session)

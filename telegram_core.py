@@ -417,6 +417,12 @@ class TelegramCommandHandler:
                     sender_id = int(sender["id"])
                 except (TypeError, ValueError):
                     sender_id = None
+            if chat_id is not None and data == "at:autologin":
+                if sender_id == chat_id and self.autotrade is not None:
+                    await self._autotrade_safe("at_login", chat_id, sender_id, "prompt", False)
+                else:
+                    await self.client.send_message(chat_id, "Auto-login only works in a private chat with the bot.")
+                return
             if chat_id is not None and (data.startswith("mode:") or data.startswith("at:")):
                 work = self._mode_or_account_button(chat_id, sender_id, data)
                 if self.background_selection:
@@ -477,7 +483,7 @@ class TelegramCommandHandler:
             else:
                 await work
             return
-        if chat_id is not None and sender_id is not None and isinstance(text, str) and getattr(self, "autotrade_enabled", False) and self.autotrade is not None:
+        if chat_id is not None and sender_id == chat_id and isinstance(text, str) and getattr(self, "autotrade_enabled", False) and self.autotrade is not None:
             if text.strip().lower() == "/cancel" and getattr(self.autotrade, "has_pending_login", None) and self.autotrade.has_pending_login(sender_id):
                 self.autotrade.cancel_pending_login(sender_id)
                 await self.client.send_message(chat_id, "Auto-login cancelled.")
@@ -683,9 +689,10 @@ class TelegramCommandHandler:
         )
 
     async def _autotrade_send(
-        self, chat_id: int, text: str, *, reply_markup: Mapping[str, Any] | None = None
+        self, chat_id: int, text: str, *, reply_markup: Mapping[str, Any] | None = None,
+        parse_mode: str | None = None
     ) -> None:
-        await self.client.send_message(chat_id, text, reply_markup=reply_markup, parse_mode=None)
+        await self.client.send_message(chat_id, text, reply_markup=reply_markup, parse_mode=parse_mode)
 
     async def _autotrade_safe(
         self, command: str, chat_id: int, sender_id: int, args: str, is_admin: bool
@@ -954,7 +961,7 @@ class TelegramCommandHandler:
                              "at:demo": ("at_demo", ""), "at:live": ("at_live", ""),
                              "at:liveconfirm": ("at_live", "confirm"),
                              "at:login": ("at_login", ""),
-                             "at:autologin": ("at_login", ""),
+                             "at:autologin": ("at_login", "prompt"),
                              "at:session": ("at_session", ""),
                              "at:session:demo": ("at_session", "demo"),
                              "at:session:real": ("at_session", "real")}.get(data, ("", ""))

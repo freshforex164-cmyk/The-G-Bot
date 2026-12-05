@@ -326,13 +326,14 @@ class TelegramCommandHandler(core.TelegramCommandHandler):
         elif target in ALL_COMMANDS - ADMIN_ONLY_COMMANDS:
             await self._dispatch(target, chat_id, sender_id=sender_id)
 
-    async def _autotrade_send(self, chat_id, text, *, reply_markup=None):
+    async def _autotrade_send(self, chat_id, text, *, reply_markup=None, parse_mode=None):
         # Service replies reuse the menu; independently delivered signal messages are untouched.
         markup = dict(reply_markup) if reply_markup else keyboard()
         rows = list(markup.get("inline_keyboard", []))
         rows.append([{"text": "Back", "callback_data": "mode:autotrade"},
                      {"text": "🏠 Main Menu", "callback_data": "menu:main"}])
-        await self._render_menu(chat_id, html.escape(text, quote=False), {"inline_keyboard": rows})
+        await self._render_menu(chat_id, text if parse_mode == "HTML" else html.escape(text, quote=False),
+                                {"inline_keyboard": rows}, fresh=parse_mode == "HTML")
 
     async def _dispatch(self, command, chat_id, *, sender_id=None, from_menu=False, args=""):
         if command == "login":
