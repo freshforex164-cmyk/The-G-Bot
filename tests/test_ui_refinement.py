@@ -52,7 +52,7 @@ class RefinementTests(unittest.IsolatedAsyncioTestCase):
         for label in ["$1.00 ✅", "$1.50", "$2.00", "$2.50", "$5.00 RISK", "$10.00 RISK",
                       "$25.00", "$50.00", "$100.00", "Fixed ✅", "Martingale", "Back"]:
             self.assertIn(label, labels)
-        self.assertNotIn("Log in to Pocket Option", labels)
+        self.assertNotIn("🔑 Auto Login (Email & Password)", labels)
         self.assertIn("connected ✅", menu["text"])
         self.assertNotIn(("start", USER), self.service.calls)
 
@@ -62,7 +62,7 @@ class RefinementTests(unittest.IsolatedAsyncioTestCase):
     async def test_missing_session_for_the_chosen_mode_asks_to_log_in(self):
         self.service.settings_data["mode"] = "live"          # Real chosen, only Demo is connected
         menu = await self.open_setup()
-        self.assertIn("Log in to Pocket Option", buttons(menu["markup"]))
+        self.assertIn("🔑 Auto Login (Email & Password)", buttons(menu["markup"]))
         self.assertIn("Real account first", menu["text"])
 
     async def test_picking_an_amount_saves_it(self):

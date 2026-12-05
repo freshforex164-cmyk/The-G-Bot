@@ -94,3 +94,16 @@ class VaultReliabilityTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(await asyncio.to_thread(finished.wait, .5))
             cleanup.assert_called_once()
             self.assertEqual(cleanup.call_args.args[0].parent, Path("data/chrome_profiles/10"))
+
+
+class PlaywrightDiscoveryTests(unittest.TestCase):
+    def test_falls_back_to_playwright_chromium_when_no_system_browser(self):
+        with TemporaryDirectory() as tmp:
+            chrome = Path(tmp) / "chromium-1148" / "chrome-linux" / "chrome"
+            chrome.parent.mkdir(parents=True)
+            chrome.write_text("#!/bin/sh\n")
+            chrome.chmod(0o755)
+            with patch("autotrade.auth.uc_handshake.shutil.which", return_value=None), \
+                 patch.dict(os.environ, {"PLAYWRIGHT_BROWSERS_PATH": tmp}, clear=False):
+                os.environ.pop("AUTOTRADE_CHROME_BINARY", None)
+                self.assertEqual(_find_browser_binary(), str(chrome))

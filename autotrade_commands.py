@@ -428,10 +428,9 @@ class AutotradeCommands:
 
     def login_markup(self, uid: int) -> dict[str, Any]:
         assert self.client is not None
-        # Never expose a server-local login URL to a phone. Keep the tested label.
+        # Single login button; /at_ssid and /at_session remain hidden fallback commands.
         return {"inline_keyboard": [
             [{"text": "🔑 Auto Login (Email & Password)", "callback_data": "at:autologin"}],
-            [{"text": "Log in to Pocket Option", "callback_data": "at:autologin"}],
         ]}
 
     @staticmethod

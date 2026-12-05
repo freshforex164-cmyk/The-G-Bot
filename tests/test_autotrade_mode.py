@@ -99,7 +99,7 @@ class ModeMenuTests(unittest.IsolatedAsyncioTestCase):
         self.service.fail = AutotradeError(409, "reauth_required", kind="demo")
         await self.handler.handle_update(tap("mode:autotrade"))
         menu = self.client.menus(USER)[-1]
-        self.assertIn("Log in to Pocket Option", buttons(menu["markup"]))
+        self.assertIn("🔑 Auto Login (Email & Password)", buttons(menu["markup"]))
         self.assertIn("Account not connected", menu["text"])
         self.assertNotIn(("start", USER), self.service.calls)
         self.assertFalse(self.handler.roster.is_active(USER))

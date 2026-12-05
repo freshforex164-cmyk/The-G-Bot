@@ -47,12 +47,11 @@ class LoginRoutingTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.handler.autotrade.pending_login[10]["step"], "email")
         self.service.auth_status.assert_not_awaited()
 
-    async def test_legacy_label_routes_into_same_email_prompt(self):
+    async def test_login_menu_has_single_auto_login_button(self):
         markup = self.handler.autotrade.login_markup(10)
-        button = next(b for row in markup["inline_keyboard"] for b in row
-                      if b["text"] == "Log in to Pocket Option")
-        self.assertEqual(button, {"text": "Log in to Pocket Option", "callback_data": "at:autologin"})
-        await self.handler._handle_update(self.callback(button["callback_data"]))
+        flat = [b for row in markup["inline_keyboard"] for b in row]
+        self.assertEqual(flat, [{"text": "🔑 Auto Login (Email & Password)", "callback_data": "at:autologin"}])
+        await self.handler._handle_update(self.callback(flat[0]["callback_data"]))
         self.assertEqual(self.handler.autotrade.pending_login[10]["step"], "email")
 
     async def test_private_only_callback_and_fsm(self):

@@ -50,7 +50,7 @@ async def execute_auto_login(
         raise AutoLoginError(
             409,
             "browser_error",
-            "Pocket Option automated browser encountered an error. Please try /at_ssid or /at_session.",
+            f"Automated browser error ({type(exc).__name__}: {str(exc)[:160]}). Please try /at_ssid or /at_session.",
         )
 
     if not result.success:
@@ -58,7 +58,7 @@ async def execute_auto_login(
             raise AutoLoginError(
                 409,
                 "challenge_blocked",
-                "Cloudflare or reCAPTCHA verification blocked automated login. "
+                f"Login page blocked by {result.challenge or 'a security check'} (Cloudflare/reCAPTCHA). "
                 "Please use manual session connection with /at_ssid (or /at_session).",
                 challenge=result.challenge,
             )
@@ -72,12 +72,25 @@ async def execute_auto_login(
             raise AutoLoginError(
                 503,
                 "missing_dependencies",
-                "Automated browser dependencies are not available on VPS. Please use /at_ssid.",
+                "Automated browser dependencies (undetected-chromedriver/selenium/setuptools) are missing on VPS. "
+                "Run scripts/setup_vps_browser.sh or use /at_ssid.",
             )
+        reasons = {
+            "browser_missing": "Chrome/Chromium binary not found on server - run scripts/setup_vps_browser.sh",
+            "display_unavailable": "virtual display (Xvfb) unavailable - run scripts/setup_vps_browser.sh",
+            "login_timeout": "login page timed out",
+            "form_not_found": "login form not found on the page",
+            "capture_failed": "no session token captured after login",
+        }
+        reason = reasons.get(result.error or "", result.error or "failed")
+        extra = (result.meta or {}).get("reason")
+        if extra:
+            reason = f"{reason}: {extra}"
+        status = 500 if result.error in ("browser_missing", "display_unavailable", "browser_crashed") else 409
         raise AutoLoginError(
-            409,
+            status,
             result.error or "capture_failed",
-            f"Login capture could not complete ({result.error or 'failed'}). Please use /at_ssid or /at_session.",
+            f"Login capture could not complete ({reason}). Please use /at_ssid or /at_session.",
         )
 
     tokens = dict(result.tokens or {})

@@ -38,12 +38,34 @@ CAPTURE_TIMEOUT = 75.0
 _BROWSER_LOCK = threading.Lock()
 
 
+def _playwright_chromium() -> str | None:
+    """Locate Playwright's standalone (non-Snap) Chromium, e.g. on Ubuntu 22.04 VPS hosts."""
+    roots = [os.environ.get("PLAYWRIGHT_BROWSERS_PATH"), str(Path.home() / ".cache" / "ms-playwright")]
+    for root in filter(None, roots):
+        hits = sorted(Path(root).glob("chromium-*/chrome-linux*/chrome"), reverse=True)
+        for hit in hits:
+            if hit.is_file() and os.access(hit, os.X_OK):
+                return str(hit)
+    try:
+        from playwright.sync_api import sync_playwright
+        with sync_playwright() as p:
+            path = p.chromium.executable_path
+        if path and os.path.isfile(path):
+            return path
+    except Exception:
+        pass
+    return None
+
+
 def _find_browser_binary() -> str | None:
-    for name in ("google-chrome", "google-chrome-stable", "chromium-browser", "chromium"):
+    override = os.environ.get("AUTOTRADE_CHROME_BINARY")
+    if override and os.path.isfile(override):
+        return override
+    for name in ("google-chrome", "google-chrome-stable", "chromium", "chromium-browser"):
         path = shutil.which(name)
         if path:
             return path
-    return None
+    return _playwright_chromium()
 
 
 @dataclass
@@ -138,8 +160,9 @@ class UndetectedChromeBackend:
             _kill_orphaned_chrome_processes(profile_dir)
             raise
         except Exception as exc:
-            logger.error("Browser capture failed (%s)", type(exc).__name__)
-            return HandshakeResult(success=False, error="browser_crashed")
+            logger.error("Browser capture failed (%s: %s)", type(exc).__name__, exc)
+            return HandshakeResult(success=False, error="browser_crashed",
+                                   meta={"reason": f"{type(exc).__name__}: {str(exc)[:200]}"})
 
     def _serialized_capture(self, user_id, email, password, cancelled, profile_dir):
         # Display.start changes process DISPLAY; never overlap display/profile owners.
@@ -149,7 +172,12 @@ class UndetectedChromeBackend:
         try:
             if cancelled.is_set():
                 return HandshakeResult(success=False, error="login_timeout")
-            return self._sync_capture(user_id, email, password, cancelled, profile_dir)
+            try:
+                return self._sync_capture(user_id, email, password, cancelled, profile_dir)
+            except Exception as exc:
+                logger.error("Browser launch/run failed (%s: %s)", type(exc).__name__, exc)
+                return HandshakeResult(success=False, error="browser_crashed",
+                                       meta={"reason": f"{type(exc).__name__}: {str(exc)[:200]}"})
         finally:
             _BROWSER_LOCK.release()
 

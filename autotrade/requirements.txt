@@ -9,6 +9,7 @@ pyjwt>=2.8
 playwright==1.49.0        # same version as the Dockerfile base image, so its Chromium matches
 psycopg[binary,pool]>=3.2
 
+setuptools>=70             # provides distutils for undetected-chromedriver on Python 3.12+
 undetected-chromedriver>=3.5.5
 selenium>=4.20.0
 pyvirtualdisplay>=3.0
