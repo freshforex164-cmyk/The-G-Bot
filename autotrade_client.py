@@ -195,6 +195,10 @@ class AutotradeClient:
     async def get_handshake(self, uid: int | str, session_id: str) -> dict[str, Any]:
         return await self._call("GET", f"/auth/handshake/{session_id}", uid, scope="login", timeout=15)
 
+    async def auto_login(self, uid: int | str, email: str, password: str) -> dict[str, Any]:
+        """Automated Pocket Option login capturing both Demo and Real sessions."""
+        return await self._call("POST", "/auth/auto-login", uid, {"email": email, "password": password}, timeout=85)
+
     async def submit_manual_session(self, uid: int | str, kind: str, ssid: str) -> dict[str, Any]:
         """Store a pasted SSID in the user's encrypted vault slot. The value is never logged."""
         return await self._call("POST", "/auth/manual-session", uid, {"kind": kind, "ssid": ssid}, timeout=45)
