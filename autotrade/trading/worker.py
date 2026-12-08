@@ -37,6 +37,9 @@ TRADE_EXPIRY_SECONDS = 60
 # Pre-order balance read: a slow broker answer must not let the signal expire (the last reading is used instead).
 PRE_ORDER_BALANCE_TIMEOUT = 2.5
 INACTIVITY_SECONDS = 300
+ROTATION_COOLDOWN_SECONDS = 900   # a rotated-away asset is skipped for 15 minutes
+PAYOUT_CHECK_SECONDS = 30
+PAYOUT_FLOOR = 80
 # Skips that are normal while following every GBot signal: counted in /at_status, no Telegram message (otherwise
 # each skipped signal would reach the chat as a buy/sell text, which Auto-Trade mode must not send).
 QUIET_SKIPS = frozenset({"payout_below_minimum", "max_concurrent", "cooldown", "duplicate_asset", "duplicate",
@@ -177,6 +180,8 @@ class UserWorker:
         self._rotation_retry_at = 0.0
         self.rotation: dict | None = None
         self._idle_since = self._clock.monotonic()
+        self._cooldown: dict[str, float] = {}         # symbol -> monotonic time it may be traded again
+        self._payout_checked_at = 0.0
         self._alerted_reason: str | None = None       # actionable skip already told to the user
 
     # -- control ------------------------------------------------------------------------------
@@ -208,8 +213,9 @@ class UserWorker:
         text = asset_switched_text(old_asset=change['old_name'], new_asset=display_asset_name(asset),
                                    payout=change['payout'])
         if change['reason'] != 'loss':
-            text = text.replace('Loss limit reached', 'Martingale cycle completed' if change['reason'] == 'win'
-                                else '5-minute inactivity limit reached')
+            text = text.replace('Loss limit reached', {'win': 'Martingale cycle completed',
+                                                       'payout': 'Payout dropped below 80%'}.get(
+                                    change['reason'], '5-minute inactivity limit reached'))
         self._alert(text)
         if self._wake is not None:
             self._wake.set()
@@ -411,6 +417,8 @@ class UserWorker:
                     if not self.rotation and not self._rotation_pending and self._clock.monotonic() - self._idle_since >= INACTIVITY_SECONDS:
                         old = self._selected_asset or s.symbol_otc
                         self._rotation_pending = (old, display_asset_name(old), 'idle')
+                    if not self.rotation and not self._rotation_pending:
+                        await self._check_payout_floor(broker, s)
                     if self._rotation_pending and self._clock.monotonic() >= self._rotation_retry_at:
                         await self._rotate_asset(broker, *self._rotation_pending)
                         s = self.settings
@@ -782,6 +790,22 @@ class UserWorker:
             self._martingale_active = False
             self.stakes.step = 0
 
+    async def _check_payout_floor(self, broker: BrokerClient, s: TradingSettings) -> None:
+        """Rotate away when the active asset's live payout drops below 80%."""
+        now = self._clock.monotonic()
+        if now - self._payout_checked_at < PAYOUT_CHECK_SECONDS:
+            return
+        self._payout_checked_at = now
+        asset = self._selected_asset or s.symbol_otc
+        try:
+            payout = await asyncio.wait_for(broker.payout(asset), timeout=5)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            return                      # unknown payout never forces a switch
+        if isinstance(payout, (int, float)) and not isinstance(payout, bool) and payout < PAYOUT_FLOOR:
+            self._rotation_pending = (asset, display_asset_name(asset), 'payout')
+
     async def _rotate_asset(self, broker: BrokerClient, old_symbol: str, old_name: str, reason: str = 'loss') -> str | None:
         """Read once, persist once, then wait for the real chart before announcing success."""
         async with self._execution_lock:
@@ -795,7 +819,10 @@ class UserWorker:
                 return None
             try:
                 rows, payouts = await asyncio.wait_for(reader(), timeout=12)
-                picked = select_open_asset(rows, payouts, old_symbol, original.min_payout)
+                now = self._clock.monotonic()
+                self._cooldown = {k: v for k, v in self._cooldown.items() if v > now}
+                self._cooldown[old_symbol] = now + ROTATION_COOLDOWN_SECONDS
+                picked = select_open_asset(rows, payouts, old_symbol, original.min_payout, set(self._cooldown))
                 if picked is None:
                     self._note('no_eligible_rotation_asset')
                     return None

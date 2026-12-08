@@ -98,6 +98,10 @@ class AutotradeClient:
         # The token goes in the fragment so it is never sent to the server or its logs.
         return f"{self.public_url}/login#t={self.token(telegram_user_id, scope='login')}"
 
+    def pair_link(self, telegram_user_id: int | str) -> str:
+        """15-minute browser pairing link; the token stays in the URL fragment (never in server logs)."""
+        return f"{self.public_url}/pair#t={self.token(telegram_user_id, scope='login')}"
+
     # -- HTTP ---------------------------------------------------------------------------------
     def _request_sync(self, method: str, path: str, token: str, body: Any, timeout: float) -> Any:
         data = None if body is None else json.dumps(body).encode()

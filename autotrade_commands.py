@@ -371,7 +371,8 @@ class AutotradeCommands:
         # Only the encrypted SSID path connects accounts; no passwords are collected.
         return {"inline_keyboard": [
             [{"text": "🔑 Connect with SSID", "callback_data": "at:session"}],
-        ]}
+        ] + ([[{"text": "🔗 Pair in Browser", "url": pair(uid)}]]
+             if callable(pair := getattr(self.client, "pair_link", None)) else [])}
 
     @staticmethod
     def stake_rows(current: Any = None) -> list[list[dict[str, str]]]:

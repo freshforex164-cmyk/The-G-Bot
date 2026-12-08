@@ -337,6 +337,40 @@ class SignalScanner:
                 await self._drop_stream(old_symbol)
         return asset
 
+    async def auto_select_best(self, chat_id: int, *, max_candidates: int = 8):
+        """Score open assets with payout >= 80% on their last ~20 closed 1-minute candles and select
+        the best one for this chat. Returns (MarketAsset, AssetScore) or None."""
+        from data.asset_selector import AssetScore, best_asset, score_candles
+        try:
+            await self.refresh_asset_matches()
+        except Exception as exc:
+            logger.warning("Auto-select refresh failed (%s).", type(exc).__name__)
+            return None
+        exclude = set(exclude_ids) if (exclude_ids := getattr(self, "auto_select_cooldown", None)) else set()
+        pool = sorted(
+            (a for a in self.asset_matches.values()
+             if a.is_open and (a.payout or 0) >= 80 and a.catalog_id not in exclude),
+            key=lambda a: -(a.payout or 0))[:max_candidates]
+        tf = STRATEGY_SETTINGS.timeframe_seconds
+
+        async def one(asset):
+            try:
+                rows = await asyncio.wait_for(self.broker.candle_history(asset.symbol, tf, tf * 25), timeout=8)
+                builder = CandleBuilder(period_seconds=tf, max_candles=30)
+                builder.seed(rows)
+                t, r, p, total = score_candles(tuple(builder.closed), asset.payout or 0)
+                return AssetScore(asset.catalog_id, asset.display_name, int(asset.payout or 0), t, r, p, total)
+            except Exception as exc:
+                logger.info("Auto-select skipped %s (%s).", asset.display_name, type(exc).__name__)
+                return None
+
+        scores = [s for s in await asyncio.gather(*(one(a) for a in pool)) if s]
+        pick = best_asset(scores)
+        if pick is None:
+            return None
+        asset = await self.select_asset(chat_id, pick.asset_id)
+        return (asset, pick) if asset else None
+
     async def select_asset(self, chat_id: int, asset_id: str) -> MarketAsset | None:
         """Subscribe the chosen symbol and wait for a fresh tick (2 x 10 s)."""
         if asset_id not in CATALOG_BY_ID:

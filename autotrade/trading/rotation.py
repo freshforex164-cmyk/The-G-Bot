@@ -2,7 +2,8 @@
 from .router import select_next_asset
 
 
-def select_open_asset(rows: list[dict], payouts: dict, old: str, minimum: int) -> tuple[str, int] | None:
+def select_open_asset(rows: list[dict], payouts: dict, old: str, minimum: int,
+                      cooling: frozenset | set = frozenset()) -> tuple[str, int] | None:
     eligible = {}
     for row in rows:
         symbol = row.get('symbol')
@@ -11,6 +12,8 @@ def select_open_asset(rows: list[dict], payouts: dict, old: str, minimum: int) -
         if not symbol.replace('_', '').replace('-', '').replace('#', '').isalnum():
             continue
         if not row.get('is_active', row.get('is_open', False)):
+            continue
+        if symbol in cooling:
             continue
         raw = payouts.get(symbol)
         if isinstance(raw, bool) or not isinstance(raw, (int, float)) or not max(80, minimum) <= raw <= 100:

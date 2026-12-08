@@ -144,6 +144,7 @@ class TelegramCommandHandler(core.TelegramCommandHandler):
     def _main_keyboard():
         # Asset-first: auto-trading starts from an asset's menu, so there is no top-level Auto Trading button.
         return keyboard([("Choose Assets", "menu:assets")],
+                        [("⚡ Auto-Select Best Asset", "menu:autoselect")],
                         [("Support / Help", "menu:help"), ("Register", "signals:register")])
 
     def _keyboard(self, chat_id):
@@ -293,6 +294,26 @@ class TelegramCommandHandler(core.TelegramCommandHandler):
             return
         await super()._handle_update(update)
 
+    async def _auto_select(self, chat_id):
+        await self._render_menu(chat_id, "⚡ Scanning assets with payout ≥80% for the cleanest trend…",
+                                keyboard([("Back", "menu:main")]))
+        picker = getattr(self.scanner, "auto_select_best", None)
+        try:
+            found = await picker(chat_id) if callable(picker) else None
+        except Exception as exc:
+            logger.warning("Auto-select failed (%s).", type(exc).__name__)
+            found = None
+        if not found:
+            await self._render_menu(chat_id, "No asset has a clean trend with payout ≥80% right now. "
+                                    "Try again in a minute or choose one yourself.",
+                                    keyboard([("Choose Assets", "menu:assets")], [("Back", "menu:main")]))
+            return
+        asset, score = found
+        name = html.escape(score.name, quote=False)
+        await self.client.send_message(chat_id, f"⚡ Auto-Selected Asset: {name} ({score.payout}% payout). "
+                                       f"Quality Score: {score.total}/100. Signals and Auto-Trade focus on this asset.")
+        await self._render_mode_menu(chat_id, name)
+
     async def _navigate_locked(self, chat_id, target, sender_id):
         try:
             async with self._menu_lock(chat_id):
@@ -304,6 +325,8 @@ class TelegramCommandHandler(core.TelegramCommandHandler):
         self._menu_context[chat_id] = target
         if target == "assets":
             await self._show_categories(chat_id)
+        elif target == "autoselect":
+            await self._auto_select(chat_id)
         elif target == "main":
             if chat_id in self._photo_menus:
                 await self._render_menu(chat_id, WELCOME_TEXT, self._main_keyboard())

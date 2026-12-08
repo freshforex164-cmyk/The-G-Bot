@@ -53,6 +53,7 @@ SAFE_SUBMIT_MESSAGES = frozenset({
     "Enter a valid password.",
 })
 LOGIN_PAGE = Path(__file__).with_name("login_page.html")
+PAIR_PAGE = Path(__file__).with_name("pair_page.html")
 
 
 def jwt_principal(secret: str, audience: str | None = None) -> Callable[..., Principal]:
@@ -460,6 +461,22 @@ def create_app(rt: Runtime, auth: Callable[..., Principal] | None = None, *,
         _get(session_id, p)
         await rt.handshakes.cancel(session_id, p.user_id)
         return Response(status_code=204)
+
+    @app.get("/pair", response_class=HTMLResponse)
+    async def pair_page() -> HTMLResponse:
+        """Browser pairing page from the DM link: the user signs in to Pocket Option in their own browser,
+        then pastes the session here; it is tied to the Telegram account in the pairing token."""
+        nonce = secrets.token_urlsafe(16)
+        html = PAIR_PAGE.read_text(encoding="utf-8").replace("{{NONCE}}", nonce)
+        return HTMLResponse(html, headers={
+            "Content-Security-Policy": (f"default-src 'none'; script-src 'nonce-{nonce}'; connect-src 'self'; "
+                                        "style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'"),
+            "Referrer-Policy": "no-referrer"})
+
+    @app.post("/auth/pair")
+    async def pair_session(body: ManualSession, p: Principal = Depends(login)):
+        """Pairing-link (login scope, 15 min) version of manual-session: same validation and vault."""
+        return await manual_session(body, p)
 
     @app.post("/auth/manual-session")
     async def manual_session(body: ManualSession, p: Principal = Depends(full)):
