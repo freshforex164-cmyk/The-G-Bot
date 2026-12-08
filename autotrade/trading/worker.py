@@ -415,6 +415,8 @@ class UserWorker:
                         await self._rotate_asset(broker, *self._rotation_pending)
                         s = self.settings
                 if self._rotation_pending or self.rotation:
+                    # Yield while a switch is pending; a bare continue starves the event loop.
+                    await asyncio.sleep(0.05)   # keep queued signals; just let other tasks run
                     continue
                 if s.mode != s0.mode or s.strategy != s0.strategy or s.follow_signals != follow:
                     await self._drain(broker)

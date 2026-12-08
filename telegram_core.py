@@ -417,12 +417,6 @@ class TelegramCommandHandler:
                     sender_id = int(sender["id"])
                 except (TypeError, ValueError):
                     sender_id = None
-            if chat_id is not None and data == "at:autologin":
-                if sender_id == chat_id and self.autotrade is not None:
-                    await self._autotrade_safe("at_login", chat_id, sender_id, "prompt", False)
-                else:
-                    await self.client.send_message(chat_id, "Auto-login only works in a private chat with the bot.")
-                return
             if chat_id is not None and (data.startswith("mode:") or data.startswith("at:")):
                 work = self._mode_or_account_button(chat_id, sender_id, data)
                 if self.background_selection:
@@ -483,55 +477,6 @@ class TelegramCommandHandler:
             else:
                 await work
             return
-        if chat_id is not None and sender_id == chat_id and isinstance(text, str) and getattr(self, "autotrade_enabled", False) and self.autotrade is not None:
-            if text.strip().lower() == "/cancel" and getattr(self.autotrade, "has_pending_login", None) and self.autotrade.has_pending_login(sender_id):
-                self.autotrade.cancel_pending_login(sender_id)
-                await self.client.send_message(chat_id, "Auto-login cancelled.")
-                return
-
-            if getattr(self.autotrade, "has_pending_login", None) and self.autotrade.has_pending_login(sender_id) and not text.startswith("/"):
-                state = self.autotrade.pending_login.get(sender_id) or {}
-                step = state.get("step")
-                if step == "email":
-                    clean_email = text.strip()
-                    if re.match(r"^[^\s@]+@[^\s@]+\.[^\s@]+$", clean_email):
-                        self.autotrade.pending_login[sender_id] = {
-                            "step": "password",
-                            "email": clean_email,
-                            "expires": time.monotonic() + 300,
-                        }
-                        await self.client.send_message(
-                            chat_id,
-                            "🔒 Please enter your Pocket Option <b>password</b>:\n\n"
-                            "<i>⚠️ For your security, your password message will be deleted immediately upon receipt.</i>",
-                            parse_mode="HTML",
-                        )
-                    else:
-                        await self.client.send_message(
-                            chat_id,
-                            "⚠️ That doesn't look like a valid email address. Please enter a valid email (or send /cancel):",
-                        )
-                    return
-
-                elif step == "password":
-                    # CRITICAL SECURITY: Immediately delete the password message!
-                    msg_id = message.get("message_id")
-                    if isinstance(msg_id, int):
-                        try:
-                            await self.client.delete_message(chat_id, msg_id)
-                        except Exception:
-                            logger.warning("Could not delete password message from chat.")
-                    email = state.get("email", "")
-                    self.autotrade.cancel_pending_login(sender_id)
-                    work = self.autotrade.execute_auto_login(chat_id, sender_id, email, text.strip())
-                    if self.background_selection:
-                        task = asyncio.create_task(work, name=f"autotrade-login-{chat_id}")
-                        self._background_tasks.add(task)
-                        task.add_done_callback(self._background_tasks.discard)
-                    else:
-                        await work
-                    return
-
         if chat_id is None or not isinstance(text, str) or not text.startswith("/"):
             return
         parts = text.split(maxsplit=1)
@@ -961,7 +906,6 @@ class TelegramCommandHandler:
                              "at:demo": ("at_demo", ""), "at:live": ("at_live", ""),
                              "at:liveconfirm": ("at_live", "confirm"),
                              "at:login": ("at_login", ""),
-                             "at:autologin": ("at_login", "prompt"),
                              "at:session": ("at_session", ""),
                              "at:session:demo": ("at_session", "demo"),
                              "at:session:real": ("at_session", "real")}.get(data, ("", ""))

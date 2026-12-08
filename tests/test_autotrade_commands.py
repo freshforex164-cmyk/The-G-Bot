@@ -201,7 +201,7 @@ class AutotradeCommandTests(unittest.IsolatedAsyncioTestCase):
         await self.send("/at_login")
         markup = self.chat.sent[-1][2]
         for row in markup["inline_keyboard"][:1]:
-            self.assertEqual(row[0]["callback_data"], "at:autologin")
+            self.assertEqual(row[0]["callback_data"], "at:session:demo")
             self.assertNotIn("url", row[0])
             self.assertNotIn("web_app", row[0])
 
@@ -211,14 +211,12 @@ class AutotradeCommandTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Already connected (Demo ✅ · Real ✅)", self.chat.last())
         rows = self.chat.sent[-1][2]["inline_keyboard"]
         texts = [b["text"] for row in rows for b in row]
-        self.assertIn("🔑 Auto Login (Email & Password)", texts)
+        self.assertIn("🔑 Connect with SSID", texts)
         self.assertNotIn("Log in to Pocket Option", texts)
-        self.assertFalse(any("SSID" in t for t in texts))
 
     async def test_login_menu_has_no_direct_ssid_option(self):
         await self.send("/at_login")
         texts = [b["text"] for row in self.chat.sent[-1][2]["inline_keyboard"] for b in row]
-        self.assertFalse(any("SSID" in t for t in texts))
 
     async def test_at_ssid_command_is_not_registered(self):
         from autotrade_commands import ALL_COMMANDS

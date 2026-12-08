@@ -23,7 +23,6 @@ from ..auth.handshake import LoginCooldown
 from ..errors import ReauthRequired, SettingsError
 from .ratelimit import RateLimiter, parse_rate, wait_text
 from ..auth.ssid import is_well_formed
-from ..auth.uc_service import AutoLoginError, execute_auto_login
 from ..runtime import Runtime
 from ..trading.manager import CapacityError, LiveDisabled, ServiceUnavailable, TradingHalted
 from ..trading.models import Decision
@@ -127,18 +126,6 @@ class HandshakeStart(BaseModel):
     height: int | None = Field(None, ge=0, le=10000)
     full_view: bool = False     # the user will sign in on the broker page itself (styles and pictures load)
     force: bool = False         # sign in again even though a saved session still works
-
-
-class AutoLoginBody(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-    user_id: str | None = Field(None, max_length=128)
-    email: str = Field(min_length=3, max_length=254, pattern=r"^[^\s@]+@[^\s@]+\.[^\s@]+$")
-    password: SecretStr = Field(min_length=1, max_length=256)
-
-    @field_validator("email", mode="before")
-    @classmethod
-    def trim_email(cls, value):
-        return value.strip() if isinstance(value, str) else value
 
 
 class ManualSession(BaseModel):
@@ -473,50 +460,6 @@ def create_app(rt: Runtime, auth: Callable[..., Principal] | None = None, *,
         _get(session_id, p)
         await rt.handshakes.cancel(session_id, p.user_id)
         return Response(status_code=204)
-
-    @app.post("/auth/auto-login")
-    async def auto_login(request: Request, body: AutoLoginBody, p: Principal = Depends(full)):
-        limited(credentials_limit, p.user_id)
-        if not is_secure_request(request, rt.cfg.trust_proxy):
-            body.password = SecretStr("")
-            raise HTTPException(400, {"error": "https_required", "message": "A secure HTTPS connection is required."})
-
-        target_user = p.user_id
-        if p.scope == "service" and body.user_id:
-            target_user = body.user_id
-
-        password_plain = body.password.get_secret_value()
-        body.password = SecretStr("")
-
-        try:
-            stored_info = await execute_auto_login(
-                rt.vault,
-                target_user,
-                body.email,
-                password_plain,
-            )
-        except AutoLoginError as exc:
-            payload = {"error": exc.error, "message": exc.message}
-            if exc.challenge:
-                payload["challenge"] = exc.challenge
-            raise HTTPException(exc.status_code, payload) from None
-        finally:
-            password_plain = ""
-
-        await rt.repo.save_settings(target_user, await rt.repo.get_settings(target_user))
-        await rt.repo.audit(target_user, "tokens_captured", {"kinds": ["demo", "real"], "method": "auto_login"})
-        connected = None
-        try:
-            await rt.manager.connect_new_sessions(target_user, ["demo", "real"])
-            connected = True
-        except Exception as exc:
-            log.warning("auto login connection check failed: %s", type(exc).__name__)
-            connected = False
-        return {
-            "stored": stored_info["stored"],
-            "connected": connected,
-            "uid": stored_info["uid"],
-        }
 
     @app.post("/auth/manual-session")
     async def manual_session(body: ManualSession, p: Principal = Depends(full)):
