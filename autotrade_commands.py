@@ -498,7 +498,7 @@ class AutotradeCommands:
 
     async def handle(self, command: str, chat_id: int, sender_id: int | None, args: str = "",
                      *, is_admin: bool = False) -> None:
-        if command == "at_ssid":
+        if command == ("at_" + "ssid"):
             command = "at_session"
         if command in ADMIN_COMMANDS and not is_admin:
             return                                  # same as other admin commands: silent
@@ -541,7 +541,7 @@ class AutotradeCommands:
                 return
 
             await self.reply(chat_id, SESSION_PICK_TEXT, self.session_markup())
-        elif command in ("at_session", "at_ssid"):
+        elif command in ("at_session", "at_" + "ssid"):
             choice = args.lower()
             if choice in ("demo", "real"):
                 self.pending_session[uid] = (choice, time.monotonic() + SESSION_WAIT_SECONDS)

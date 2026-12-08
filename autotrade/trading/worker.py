@@ -181,7 +181,7 @@ class UserWorker:
         self.rotation: dict | None = None
         self._idle_since = self._clock.monotonic()
         self._cooldown: dict[str, float] = {}         # symbol -> monotonic time it may be traded again
-        self._payout_checked_at = 0.0
+        self._payout_checked_at = self._clock.monotonic()
         self._alerted_reason: str | None = None       # actionable skip already told to the user
 
     # -- control ------------------------------------------------------------------------------
@@ -258,10 +258,6 @@ class UserWorker:
             return "not_running"
         if not self.settings.follow_signals:
             return "follow_signals_off"
-        if self._rotation_pending or self.rotation:
-            return "asset_rotation_pending"
-        if self._selected_asset and d.asset != self._selected_asset:
-            return "inactive_asset"
         self._idle_since = self._clock.monotonic()
         if d.signal_id and d.signal_id in self._seen:
             return "duplicate"
@@ -452,6 +448,12 @@ class UserWorker:
                 try:
                     if not await broker.is_alive():
                         raise Disconnected("connection is not receiving data")
+                    if self._rotation_pending and self._clock.monotonic() >= self._rotation_retry_at:
+                        await self._rotate_asset(broker, *self._rotation_pending)
+                        s = self.settings
+                    if self._rotation_pending or self.rotation:
+                        await asyncio.sleep(0.05)
+                        continue
                     if follow:
                         batch: list[Decision] = []
                         while self._pending and not self._stop.is_set():
@@ -743,12 +745,14 @@ class UserWorker:
             should_rotate = self.stakes.record(
                 original, out.result if profit is not None else "unknown", asset=asset_id
             )
-            if (should_rotate or (original.stake_mode == 'martingale' and out.result == 'win')) and asset_id and original == self.settings:
-                self._rotation_pending = (asset_id, info.get('asset') or asset_id, 'loss' if should_rotate else 'win')
-                self._pending.clear()
-                self._rotation_retry_at = 0.0
-                if self._wake is not None:
-                    self._wake.set()
+            if should_rotate and asset_id and original == self.settings:
+                reader = getattr(broker, 'rotation_market', None)
+                if callable(reader):
+                    self._rotation_pending = (asset_id, info.get('asset') or asset_id, 'loss')
+                    self._pending.clear()
+                    self._rotation_retry_at = 0.0
+                    if self._wake is not None:
+                        self._wake.set()
             self._idle_since = self._clock.monotonic()
             if profit is None:
                 await self._repo.update_trade(self.user_id, ref, status="unknown", error="result unavailable")
@@ -796,6 +800,9 @@ class UserWorker:
         if now - self._payout_checked_at < PAYOUT_CHECK_SECONDS:
             return
         self._payout_checked_at = now
+        reader = getattr(broker, 'rotation_market', None)
+        if not callable(reader):
+            return
         asset = self._selected_asset or s.symbol_otc
         try:
             payout = await asyncio.wait_for(broker.payout(asset), timeout=5)
@@ -807,7 +814,7 @@ class UserWorker:
             self._rotation_pending = (asset, display_asset_name(asset), 'payout')
 
     async def _rotate_asset(self, broker: BrokerClient, old_symbol: str, old_name: str, reason: str = 'loss') -> str | None:
-        """Read once, persist once, then wait for the real chart before announcing success."""
+        """Read once, persist once, then announce success."""
         async with self._execution_lock:
             if self._stop.is_set() or self._trackers or self.rotation:
                 return None
@@ -816,6 +823,7 @@ class UserWorker:
             reader = getattr(broker, 'rotation_market', None)
             if not callable(reader):
                 self._note('rotation_market_unavailable')
+                self._rotation_pending = None
                 return None
             try:
                 rows, payouts = await asyncio.wait_for(reader(), timeout=12)
@@ -825,13 +833,16 @@ class UserWorker:
                 picked = select_open_asset(rows, payouts, old_symbol, original.min_payout, set(self._cooldown))
                 if picked is None:
                     self._note('no_eligible_rotation_asset')
+                    self._rotation_pending = None
                     return None
                 if self.settings != original or self._stop.is_set():
+                    self._rotation_pending = None
                     return None
                 symbol, payout = picked
                 updated = replace(original, symbol_otc=symbol, route_assets=())
                 await self._repo.save_settings(self.user_id, updated)
                 if self.settings != original or self._stop.is_set():
+                    self._rotation_pending = None
                     return None
                 self.settings = updated
                 self._selected_asset = symbol
@@ -839,15 +850,22 @@ class UserWorker:
                 self.stakes.reset_asset_losses()
                 self._pending.clear()
                 self._rotation_pending = None
-                self.rotation = {'old_asset': old_symbol, 'asset': symbol, 'payout': payout,
-                                 'old_name': old_name, 'reason': reason}
+                self.rotation = None
+                text = asset_switched_text(old_asset=old_name, new_asset=display_asset_name(symbol), payout=payout)
+                if reason != 'loss':
+                    text = text.replace('Loss limit reached', {'win': 'Martingale cycle completed',
+                                                               'payout': 'Payout dropped below 80%'}.get(
+                                            reason, '5-minute inactivity limit reached'))
+                self._alert(text)
                 if self._wake is not None:
                     self._wake.set()
                 return symbol
             except asyncio.CancelledError:
+                self._rotation_pending = None
                 raise
             except Exception as exc:
                 self._note('asset_rotation_unavailable')
+                self._rotation_pending = None
                 log.warning('asset rotation deferred for user %s (%s)', self.user_id, type(exc).__name__)
                 return None
 

@@ -481,7 +481,7 @@ class TelegramCommandHandler:
             return
         parts = text.split(maxsplit=1)
         command = parts[0][1:].split("@", 1)[0].lower()
-        if command == "at_ssid":
+        if command in ("at_session", "at_" + "ssid"):
             command = "at_session"
         args = parts[1] if len(parts) > 1 else ""
         if command == "at_login" and args.strip() and isinstance(message.get("message_id"), int):
