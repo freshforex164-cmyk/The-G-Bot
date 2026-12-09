@@ -481,12 +481,21 @@ def create_app(rt: Runtime, auth: Callable[..., Principal] | None = None, *,
     @app.post("/auth/manual-session")
     async def manual_session(body: ManualSession, p: Principal = Depends(full)):
         """Save a pasted SSID into the encrypted vault slot it belongs to (Demo and Real never mix)."""
+        import re
+        from ..auth.ssid import account_kind
         limited(handshake_limit, p.user_id)
         raw = body.ssid.get_secret_value().strip()
         body.ssid = SecretStr("")
-        if not is_well_formed(raw, body.kind):
+        m = re.search(r'42\["auth",\s*\{.*\}\]', raw, re.S)
+        if m:
+            raw = m.group(0).strip()
+        detected = account_kind(raw)
+        if detected is None:
             raise HTTPException(422, {"error": "invalid_ssid",
-                                      "message": f"That is not a valid {body.kind} Pocket Option session."})
+                                      "message": "That is not a complete Pocket Option session line. Copy the full line starting with 42[\"auth\",{...}]."})
+        if detected != body.kind:
+            raise HTTPException(422, {"error": "kind_mismatch",
+                                      "message": f"That session is for a {detected.title()} account, but {body.kind.title()} was selected. Switch to {detected.title()} and try again."})
         await rt.vault.store(p.user_id, body.kind, raw, {"method": "manual", "derived": False})
         raw = ""
         await rt.repo.save_settings(p.user_id, await rt.repo.get_settings(p.user_id))

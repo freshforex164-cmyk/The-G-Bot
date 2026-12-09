@@ -17,7 +17,8 @@ border-radius:8px;border:1px solid #2a3a4a;background:#18232f;color:inherit;font
 const token=new URLSearchParams(location.hash.slice(1)).get("t");history.replaceState(null,"",location.pathname);
 const msg=(t,c)=>{const m=document.getElementById("msg");m.textContent=t;m.className=c||"";};
 if(!token){msg("This pairing link is missing its code. Tap Pair in Browser in Telegram again.","bad");document.getElementById("go").disabled=true;}
-document.getElementById("go").onclick=async()=>{const el=document.getElementById("ssid");const ssid=el.value.trim();
+document.getElementById("go").onclick=async()=>{const el=document.getElementById("ssid");let ssid=el.value.trim();
+ const m=ssid.match(/42\["auth",\s*\{.*\}\]/s);if(m){ssid=m[0];}
  if(!ssid.startsWith('42["auth"')){msg('Paste the full line starting with 42["auth",','bad');return;}
  msg("Pairing…");try{const r=await fetch(new URL("auth/pair",new URL(".",location.href)),{method:"POST",cache:"no-store",
  headers:{"Authorization":"Bearer "+token,"Content-Type":"application/json"},body:JSON.stringify({kind:document.getElementById("kind").value,ssid})});

@@ -368,11 +368,15 @@ class AutotradeCommands:
 
     def login_markup(self, uid: int) -> dict[str, Any]:
         assert self.client is not None
-        # Only the encrypted SSID path connects accounts; no passwords are collected.
-        return {"inline_keyboard": [
+        buttons = [
             [{"text": "🔑 Connect with SSID", "callback_data": "at:session"}],
-        ] + ([[{"text": "🔗 Pair in Browser", "url": pair(uid)}]]
-             if callable(pair := getattr(self.client, "pair_link", None)) else [])}
+        ]
+        link = self.client.pair_link(uid) if hasattr(self.client, "pair_link") else None
+        if link:
+            buttons.append([{"text": "🔗 Pair in Browser", "url": link}])
+        else:
+            buttons.append([{"text": "🔗 Pair in Browser", "callback_data": "at:pair_help"}])
+        return {"inline_keyboard": buttons}
 
     @staticmethod
     def stake_rows(current: Any = None) -> list[list[dict[str, str]]]:
@@ -524,6 +528,19 @@ class AutotradeCommands:
             stats = await c.stats(uid)
             await self.reply(chat_id, overview_text(stats) + "\n\nCommands: /at_login /at_start /at_stop "
                              "/at_stats /at_balance /at_set /at_live /at_demo /at_logout")
+        elif command == "at_pair_help":
+            await self.login_reply(
+                chat_id,
+                "🔗 <b>Browser Pairing Setup</b>\n\n"
+                "To use browser pairing on mobile, your VPS needs an external public URL so your phone can reach it.\n"
+                "In your VPS <code>.env</code> file, set:\n"
+                "<code>AUTOTRADE_PUBLIC_URL=http://<VPS_PUBLIC_IP>:8100</code>\n"
+                "(or your HTTPS domain / Cloudflare tunnel URL), then run:\n"
+                "<code>sudo systemctl restart gbot gbot-autotrade</code>\n\n"
+                "💡 <b>Direct Connection:</b>\n"
+                "You can connect right now without any public URL by tapping <b>🔑 Connect with SSID</b> below!",
+                self.session_markup(),
+            )
         elif command == "at_login":
             connected = None
             try:

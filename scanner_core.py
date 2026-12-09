@@ -65,6 +65,7 @@ class SignalScanner:
         self.recommendations = RecommendationCache()
         self.signals: dict[str, Signal] = {}
         self.unmatched_catalog_names: list[str] = []
+        self._last_payouts: dict[str, float] = {}
         self._tasks: dict[str, asyncio.Task[None]] = {}
         self._preparation_tasks: set[asyncio.Task[None]] = set()
         self._unselected_since: dict[str, float] = {}
@@ -140,8 +141,10 @@ class SignalScanner:
         try:
             payouts = await asyncio.wait_for(self.broker.payouts(), timeout=5.0)
         except Exception as exc:
-            logger.warning("Live payouts unavailable (%s).", type(exc).__name__)
-            return {}
+            logger.warning("Live payouts unavailable (%s); checking cache.", type(exc).__name__)
+            payouts = getattr(self, "_last_payouts", {})
+        if payouts:
+            self._last_payouts = dict(payouts)
         return {
             symbol: float(value)
             for symbol, value in payouts.items()
@@ -156,10 +159,14 @@ class SignalScanner:
             )
         except Exception as exc:
             logger.warning(
-                "Payouts unavailable (%s); asset selection remains unfiltered.",
+                "Payouts unavailable (%s); using cached payouts if available.",
                 type(exc).__name__,
             )
             payouts = {}
+        if payouts:
+            self._last_payouts = dict(payouts)
+        elif getattr(self, "_last_payouts", None):
+            payouts = dict(self._last_payouts)
         self.asset_matches = match_runtime_assets(rows, payouts)
         self.unmatched_catalog_names = [
             asset.name
@@ -346,6 +353,13 @@ class SignalScanner:
         except Exception as exc:
             logger.warning("Auto-select refresh failed (%s).", type(exc).__name__)
             return None
+        # If feed just booted and payouts haven't arrived yet, wait briefly and retry once
+        if not any((a.payout or 0) > 0 for a in self.asset_matches.values()) and getattr(self.broker, "is_connected", False):
+            await asyncio.sleep(1.0)
+            try:
+                await self.refresh_asset_matches()
+            except Exception:
+                pass
         exclude = set(exclude_ids) if (exclude_ids := getattr(self, "auto_select_cooldown", None)) else set()
         pool = sorted(
             (a for a in self.asset_matches.values()

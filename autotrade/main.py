@@ -32,7 +32,8 @@ if __name__ == "__main__":
     import uvicorn
 
     os.environ["AUTOTRADE_BOOT"] = "1"
-    # Bind privately on the VPS. A local TLS proxy serves the public login URL.
-    uvicorn.run(build_app(), host=os.getenv("AUTOTRADE_HOST", "127.0.0.1"),
-                port=int(os.getenv("AUTOTRADE_PORT", "8100")), proxy_headers=True,
-                forwarded_allow_ips=os.getenv("FORWARDED_ALLOW_IPS", "127.0.0.1,::1"))
+    # Bind on 0.0.0.0 by default so the public pairing URL is reachable directly or via reverse proxy.
+    host = os.getenv("AUTOTRADE_HOST", "").strip() or "0.0.0.0"
+    port = int(os.getenv("AUTOTRADE_PORT", "8100"))
+    uvicorn.run(build_app(), host=host, port=port, proxy_headers=True,
+                forwarded_allow_ips=os.getenv("FORWARDED_ALLOW_IPS", "*"))

@@ -42,6 +42,21 @@ def make_jwt(secret: str, claims: dict[str, Any]) -> str:
     return f"{header}.{payload}.{_b64(signature)}"
 
 
+
+def is_loopback_url(url: str | None) -> bool:
+    """Return True if url is empty or points to a loopback address (127.x, localhost, 0.0.0.0, ::1)."""
+    if not url:
+        return True
+    from urllib.parse import urlsplit
+    try:
+        parsed = urlsplit(url)
+        host = (parsed.hostname or "").strip().lower()
+        if not host:
+            return True
+        return host in {"127.0.0.1", "localhost", "::1", "0.0.0.0"} or host.startswith("127.")
+    except Exception:
+        return True
+
 def service_user_id(telegram_user_id: int | str) -> str:
     return f"tg:{int(telegram_user_id)}"
 
@@ -68,7 +83,14 @@ class AutotradeClient:
         if len(jwt_secret) < 32:
             raise ValueError("AUTOTRADE_JWT_SECRET must be at least 32 characters")
         self.base_url = base_url.rstrip("/")
-        self.public_url = (public_url or base_url).rstrip("/")
+        # public_url must be externally reachable by end-user mobile devices.
+        # Never silently fall back to loopback base_url in production.
+        candidate = public_url or (base_url if not is_loopback_url(base_url) else None)
+        allow_loopback = os.getenv("ALLOW_LOOPBACK_PAIRING", "").strip().lower() in {"1", "true", "yes"}
+        if candidate and (not is_loopback_url(candidate) or allow_loopback):
+            self.public_url = candidate.rstrip("/")
+        else:
+            self.public_url = None
         self._secret = jwt_secret
         self._timeout = timeout
         self._open = opener or urllib.request.urlopen
@@ -81,7 +103,16 @@ class AutotradeClient:
         secret = os.environ.get("AUTOTRADE_JWT_SECRET", "").strip()
         if not url or not secret:
             return None
-        return cls(url, secret, public_url=os.environ.get("AUTOTRADE_PUBLIC_URL", "").strip() or None)
+        public_candidate = (
+            os.getenv("AUTOTRADE_PUBLIC_URL", "").strip()
+            or os.getenv("AUTOTRADE_PAIR_URL", "").strip()
+            or os.getenv("PUBLIC_URL", "").strip()
+        )
+        if not public_candidate and os.getenv("AUTOTRADE_PUBLIC_HOST", "").strip():
+            host = os.getenv("AUTOTRADE_PUBLIC_HOST", "").strip()
+            port = os.getenv("AUTOTRADE_PORT", "8100").strip()
+            public_candidate = f"http://{host}:{port}"
+        return cls(url, secret, public_url=public_candidate or None)
 
     def token(self, telegram_user_id: int | str | None, *, scope: str = "full", admin: bool = False) -> str:
         now = int(self._clock())
@@ -96,10 +127,13 @@ class AutotradeClient:
 
     def login_link(self, telegram_user_id: int | str) -> str:
         # The token goes in the fragment so it is never sent to the server or its logs.
-        return f"{self.public_url}/login#t={self.token(telegram_user_id, scope='login')}"
+        base = self.public_url or self.base_url
+        return f"{base}/login#t={self.token(telegram_user_id, scope='login')}"
 
-    def pair_link(self, telegram_user_id: int | str) -> str:
-        """15-minute browser pairing link; the token stays in the URL fragment (never in server logs)."""
+    def pair_link(self, telegram_user_id: int | str) -> str | None:
+        """15-minute browser pairing link; returns None if no external public URL is configured."""
+        if not self.public_url:
+            return None
         return f"{self.public_url}/pair#t={self.token(telegram_user_id, scope='login')}"
 
     # -- HTTP ---------------------------------------------------------------------------------
