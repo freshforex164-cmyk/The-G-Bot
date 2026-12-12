@@ -827,6 +827,11 @@ class TelegramCommandHandler:
                 chat_id, category_index, f"{name} isn't available right now.\n\n"
             )
             return
+        if self._is_auto(chat_id) and self._autotrade_allowed(chat_id) and self.autotrade and self.autotrade.client:
+            try:
+                await self.autotrade.client.update_settings(int(chat_id), {"symbol_otc": live.symbol})
+            except Exception as exc:
+                logger.debug("Could not synchronize autotrade symbol (%s).", type(exc).__name__)
         await self._render_mode_menu(chat_id, name)
 
     # ---- mode: 📡 Receive Signals vs 🤖 Auto-Trade -------------------------------------------------
@@ -1030,6 +1035,13 @@ class TelegramCommandHandler:
                 chat_id, name, f"⚠️ Your balance ${float(balance):,.2f} is below the ${stake:.2f} trade amount. "
                 "Pick a lower amount or top up your account.\n\n")
             return
+        subscriber = self.subscribers.subscribers.get(chat_id)
+        selected_symbol = getattr(subscriber, "selected_asset", None)
+        if selected_symbol and self._autotrade_allowed(chat_id) and self.autotrade and self.autotrade.client:
+            try:
+                await self.autotrade.client.update_settings(int(chat_id), {"symbol_otc": selected_symbol})
+            except Exception:
+                pass
         started, detail, markup = await self.autotrade.enable_follow(int(chat_id))
         if started:
             await asyncio.to_thread(self.subscribers.set_subscribed, chat_id, True)

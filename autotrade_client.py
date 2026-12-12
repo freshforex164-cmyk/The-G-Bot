@@ -15,6 +15,8 @@ import json
 import os
 import time
 import urllib.error
+import socket
+import urllib.parse
 import urllib.request
 from typing import Any, Callable
 
@@ -79,13 +81,15 @@ class AutotradeClient:
         timeout: float = 20.0,
         opener: Callable[..., Any] | None = None,
         clock: Callable[[], float] = time.time,
+        dns_checker: Callable[[str], tuple[bool, str]] | None = None,
     ) -> None:
         if len(jwt_secret) < 32:
             raise ValueError("AUTOTRADE_JWT_SECRET must be at least 32 characters")
         self.base_url = base_url.rstrip("/")
         # public_url must be externally reachable by end-user mobile devices.
         # Never silently fall back to loopback base_url in production.
-        candidate = public_url or (base_url if not is_loopback_url(base_url) else None)
+        self.raw_public_url = public_url or (base_url if not is_loopback_url(base_url) else None)
+        candidate = self.raw_public_url
         allow_loopback = os.getenv("ALLOW_LOOPBACK_PAIRING", "").strip().lower() in {"1", "true", "yes"}
         if candidate and (not is_loopback_url(candidate) or allow_loopback):
             self.public_url = candidate.rstrip("/")
@@ -95,6 +99,37 @@ class AutotradeClient:
         self._timeout = timeout
         self._open = opener or urllib.request.urlopen
         self._clock = clock
+        self._dns_checker = dns_checker
+        self._reachability_cache: tuple[float, bool, str] | None = None
+
+    def is_public_reachable(self) -> tuple[bool, str]:
+        """Check if public_url host is resolvable via DNS and reachable."""
+        target = self.public_url or self.raw_public_url
+        if not target:
+            return False, "AUTOTRADE_PUBLIC_URL not configured"
+        now = self._clock()
+        cached = self._reachability_cache
+        if cached and (now - cached[0]) < 30.0:
+            return cached[1], cached[2]
+        if self._dns_checker is not None:
+            res = self._dns_checker(target)
+            self._reachability_cache = (now, res[0], res[1])
+            return res
+        try:
+            parsed = urllib.parse.urlparse(target)
+            host = parsed.hostname
+            if not host:
+                res = (False, "invalid URL format")
+            else:
+                port = parsed.port or (443 if parsed.scheme == "https" else 80)
+                socket.getaddrinfo(host, port, proto=socket.IPPROTO_TCP)
+                res = (True, "DNS OK")
+        except socket.gaierror as exc:
+            res = (False, f"DNS resolution failed ({exc})")
+        except Exception as exc:
+            res = (False, f"Reachability check failed ({type(exc).__name__})")
+        self._reachability_cache = (now, res[0], res[1])
+        return res
 
     @classmethod
     def from_env(cls) -> "AutotradeClient | None":
@@ -131,9 +166,16 @@ class AutotradeClient:
         return f"{base}/login#t={self.token(telegram_user_id, scope='login')}"
 
     def pair_link(self, telegram_user_id: int | str) -> str | None:
-        """15-minute browser pairing link; returns None if no external public URL is configured."""
+        """15-minute browser pairing link; returns None if no external public URL is configured
+        or if an ephemeral tunnel (e.g. trycloudflare.com) fails DNS resolution."""
         if not self.public_url:
             return None
+        parsed = urllib.parse.urlparse(self.public_url)
+        host = parsed.hostname or ""
+        if host.endswith(".trycloudflare.com") or self._dns_checker is not None:
+            reachable, _ = self.is_public_reachable()
+            if not reachable:
+                return None
         return f"{self.public_url}/pair#t={self.token(telegram_user_id, scope='login')}"
 
     # -- HTTP ---------------------------------------------------------------------------------

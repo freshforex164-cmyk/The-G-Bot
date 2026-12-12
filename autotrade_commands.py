@@ -529,13 +529,27 @@ class AutotradeCommands:
             await self.reply(chat_id, overview_text(stats) + "\n\nCommands: /at_login /at_start /at_stop "
                              "/at_stats /at_balance /at_set /at_live /at_demo /at_logout")
         elif command == "at_pair_help":
+            diagnostic = ""
+            if self.client:
+                raw = getattr(self.client, "raw_public_url", None) or getattr(self.client, "public_url", None)
+                if raw:
+                    checker = getattr(self.client, "is_public_reachable", None)
+                    reachable, err = checker() if callable(checker) else (True, "")
+                    if not reachable:
+                        diagnostic = (
+                            f"⚠️ <b>Tunnel Reachability Notice:</b>\n"
+                            f"Your configured public URL (<code>{html.escape(raw)}</code>) could not be reached ({html.escape(err)}).\n"
+                            "If you are using a free Cloudflare tunnel (<code>trycloudflare.com</code>), "
+                            "it may have expired or stopped running.\n\n"
+                        )
             await self.login_reply(
                 chat_id,
-                "🔗 <b>Browser Pairing Setup</b>\n\n"
+                f"🔗 <b>Browser Pairing Setup</b>\n\n"
+                f"{diagnostic}"
                 "To use browser pairing on mobile, your VPS needs an external public URL so your phone can reach it.\n"
                 "In your VPS <code>.env</code> file, set:\n"
                 "<code>AUTOTRADE_PUBLIC_URL=http://<VPS_PUBLIC_IP>:8100</code>\n"
-                "(or your HTTPS domain / Cloudflare tunnel URL), then run:\n"
+                "(or your HTTPS domain / active Cloudflare tunnel URL), then run:\n"
                 "<code>sudo systemctl restart gbot gbot-autotrade</code>\n\n"
                 "💡 <b>Direct Connection:</b>\n"
                 "You can connect right now without any public URL by tapping <b>🔑 Connect with SSID</b> below!",

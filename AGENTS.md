@@ -19,3 +19,6 @@
 
 - Route credential login callbacks directly to the private email FSM; preserve HTML only for explicit login replies, because account checks and menu locks must not hide reconnect prompts.
 - Keep browser capture serialized and profile-scoped with cancellation cleanup; verify account flags before vault writes, because virtual displays and persistent profiles cannot safely overlap.
+
+- Reset the worker inactivity timer upon asset rotation, rotation rejection, or trade execution, and verify candidate payout before locking; rotation must not cycle before a full inactivity window.
+- Probe ephemeral pairing URLs with DNS reachability before rendering button links, falling back to pairing help and manual SSID capture; dead tunnels must not present broken links.

@@ -621,6 +621,7 @@ class UserWorker:
                 return
             if not recovery:
                 self.stakes.step = 0
+            self._idle_since = self._clock.monotonic()
             await self._execute_trade(broker, d, s, symbols, pushed=pushed, payout=payout)
 
     async def _execute_trade(self, broker: BrokerClient, d: Decision, s: TradingSettings, symbols: tuple[str, ...],
@@ -824,6 +825,7 @@ class UserWorker:
             if not callable(reader):
                 self._note('rotation_market_unavailable')
                 self._rotation_pending = None
+                self._idle_since = self._clock.monotonic()
                 return None
             try:
                 rows, payouts = await asyncio.wait_for(reader(), timeout=12)
@@ -834,15 +836,35 @@ class UserWorker:
                 if picked is None:
                     self._note('no_eligible_rotation_asset')
                     self._rotation_pending = None
+                    self._idle_since = self._clock.monotonic()
                     return None
                 if self.settings != original or self._stop.is_set():
                     self._rotation_pending = None
+                    self._idle_since = self._clock.monotonic()
                     return None
                 symbol, payout = picked
+
+                # Verify candidate feed and payout availability before locking onto it
+                try:
+                    check_payout = await asyncio.wait_for(broker.payout(symbol), timeout=3.0)
+                    if check_payout is None or (isinstance(check_payout, (int, float)) and check_payout < original.min_payout):
+                        self._note('candidate_payout_unavailable')
+                        self._cooldown[symbol] = now + 120
+                        self._rotation_pending = None
+                        self._idle_since = self._clock.monotonic()
+                        return None
+                except Exception:
+                    self._note('candidate_feed_unavailable')
+                    self._cooldown[symbol] = now + 120
+                    self._rotation_pending = None
+                    self._idle_since = self._clock.monotonic()
+                    return None
+
                 updated = replace(original, symbol_otc=symbol, route_assets=())
                 await self._repo.save_settings(self.user_id, updated)
                 if self.settings != original or self._stop.is_set():
                     self._rotation_pending = None
+                    self._idle_since = self._clock.monotonic()
                     return None
                 self.settings = updated
                 self._selected_asset = symbol
@@ -851,6 +873,7 @@ class UserWorker:
                 self._pending.clear()
                 self._rotation_pending = None
                 self.rotation = None
+                self._idle_since = self._clock.monotonic()
                 text = asset_switched_text(old_asset=old_name, new_asset=display_asset_name(symbol), payout=payout)
                 if reason != 'loss':
                     text = text.replace('Loss limit reached', {'win': 'Martingale cycle completed',
@@ -866,6 +889,7 @@ class UserWorker:
             except Exception as exc:
                 self._note('asset_rotation_unavailable')
                 self._rotation_pending = None
+                self._idle_since = self._clock.monotonic()
                 log.warning('asset rotation deferred for user %s (%s)', self.user_id, type(exc).__name__)
                 return None
 

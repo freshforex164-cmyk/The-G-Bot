@@ -138,3 +138,40 @@ class WorkerAssetRotationTests(unittest.IsolatedAsyncioTestCase):
             )
         finally:
             await e.rt.manager.stop("u", drain=False)
+
+    async def test_inactivity_window_resets_after_rotation_and_requires_full_window(self):
+        e = Env()
+        await e.add_user("u", kinds=("demo",))
+        world = e.world("u")
+        world.balance = 100.0
+        world.payout = 85
+        world.payouts = {
+            "EURUSD_otc": 90,
+            "UKBrent_otc": 92,
+            "XAUUSD_otc": 90,
+        }
+        await e.repo.save_settings("u", TradingSettings(stake_mode="fixed", stake=1.0, symbol_otc="EURUSD_otc"))
+        try:
+            await e.rt.manager.start("u")
+            w = e.rt.manager._workers["u"]
+            self.assertTrue(await wait_until(lambda: w.status.value == "running"))
+
+            # Advance clock by 301 seconds without trades -> triggers 5-min inactivity rotation
+            e.clock.advance(301)
+            self.assertTrue(await wait_until(lambda: w.settings.symbol_otc == "UKBrent_otc"))
+            self.assertEqual(w.settings.symbol_otc, "UKBrent_otc")
+
+            # Crucial check: verify that _idle_since was cleanly reset
+            self.assertLessEqual(e.clock.monotonic() - w._idle_since, 2.0)
+
+            # Advance clock by only 15 seconds (passing rotation retry timer of 10s)
+            e.clock.advance(15)
+            # Worker must NOT rotate again to XAUUSD_otc because only 15 seconds elapsed
+            self.assertEqual(w.settings.symbol_otc, "UKBrent_otc")
+
+            # Now advance full 301 seconds on the new asset -> only then rotates to XAUUSD_otc
+            e.clock.advance(301)
+            self.assertTrue(await wait_until(lambda: w.settings.symbol_otc == "XAUUSD_otc"))
+            self.assertEqual(w.settings.symbol_otc, "XAUUSD_otc")
+        finally:
+            await e.rt.manager.stop("u", drain=False)
