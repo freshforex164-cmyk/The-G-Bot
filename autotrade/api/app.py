@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import io
+import zipfile
 import logging
 import secrets
 from dataclasses import dataclass
@@ -54,6 +56,16 @@ SAFE_SUBMIT_MESSAGES = frozenset({
 })
 LOGIN_PAGE = Path(__file__).with_name("login_page.html")
 PAIR_PAGE = Path(__file__).with_name("pair_page.html")
+bearer_scheme = HTTPBearer(auto_error=False)
+EXTENSION_DIR = Path(__file__).resolve().parents[2] / "extension"
+
+
+class PairSessionPayload(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+    token: str | None = None
+    kind: Literal["demo", "real"] | None = None
+    ssid: SecretStr = Field(min_length=20, max_length=4096)
+
 
 
 def jwt_principal(secret: str, audience: str | None = None) -> Callable[..., Principal]:
@@ -63,7 +75,7 @@ def jwt_principal(secret: str, audience: str | None = None) -> Callable[..., Pri
         raise RuntimeError("AUTOTRADE_JWT_SECRET must be at least 32 characters")
     bearer = HTTPBearer(auto_error=False)
 
-    def dep(creds: HTTPAuthorizationCredentials | None = Depends(bearer)) -> Principal:
+    def dep(creds: HTTPAuthorizationCredentials | None = Depends(bearer_scheme)) -> Principal:
         if creds is None:
             raise HTTPException(401, "missing bearer token")
         try:
@@ -264,9 +276,11 @@ def create_app(rt: Runtime, auth: Callable[..., Principal] | None = None, *,
             {"type": error["type"], "loc": list(error["loc"]), "msg": "Invalid input."}
             for error in exc.errors()
         ]})
-    if rt.cfg.cors_origins:
-        app.add_middleware(CORSMiddleware, allow_origins=list(rt.cfg.cors_origins), allow_credentials=False,
-                           allow_methods=["GET", "POST", "PATCH", "DELETE"], allow_headers=["Authorization", "Content-Type"])
+    cors_origins = list(rt.cfg.cors_origins) + ["https://pocketoption.com"]
+    app.add_middleware(CORSMiddleware, allow_origins=cors_origins, allow_credentials=False,
+                       allow_origin_regex=r"https://([a-z0-9-]+\.)+pocketoption\.com|chrome-extension://[a-p]{32}",
+                       allow_methods=["GET", "POST", "PATCH", "DELETE", "OPTIONS"],
+                       allow_headers=["Authorization", "Content-Type"])
 
     @app.middleware("http")
     async def no_store(request: Request, call_next):
@@ -473,10 +487,96 @@ def create_app(rt: Runtime, auth: Callable[..., Principal] | None = None, *,
                                         "style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'"),
             "Referrer-Policy": "no-referrer"})
 
+    @app.get("/extension.zip")
+    async def download_extension() -> Response:
+        """Download the G-Bot pairing browser extension as a zip file for Kiwi Browser / Chrome."""
+        if not EXTENSION_DIR.is_dir():
+            raise HTTPException(404, "Extension directory not found")
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+            for file_path in sorted(EXTENSION_DIR.rglob("*")):
+                if file_path.is_file() and not file_path.name.startswith("."):
+                    arcname = file_path.relative_to(EXTENSION_DIR)
+                    zf.write(file_path, arcname=str(arcname))
+        buf.seek(0)
+        return Response(
+            content=buf.getvalue(),
+            media_type="application/zip",
+            headers={
+                "Content-Disposition": 'attachment; filename="gbot-extension.zip"',
+                "Cache-Control": "no-cache",
+            },
+        )
+
+    def _resolve_pair_user(body_token: str | None, creds: HTTPAuthorizationCredentials | None) -> str:
+        token = creds.credentials if creds else body_token
+        if not token:
+            raise HTTPException(401, "missing bearer token")
+        try:
+            claims = jwt.decode(
+                token,
+                rt.cfg.jwt_secret,
+                algorithms=["HS256"],
+                audience=rt.cfg.jwt_audience,
+                options={"require": ["exp", "sub"], "verify_aud": rt.cfg.jwt_audience is not None},
+            )
+        except jwt.PyJWTError:
+            raise HTTPException(401, "invalid or expired token") from None
+        sub = str(claims["sub"])
+        if not (0 < len(sub) <= 128):
+            raise HTTPException(401, "invalid token")
+        scope = str(claims.get("scope", "full"))
+        if scope not in ("full", "login"):
+            raise HTTPException(403, "this token cannot be used here")
+        return sub
+
+    @app.post("/api/pair")
     @app.post("/auth/pair")
-    async def pair_session(body: ManualSession, p: Principal = Depends(login)):
-        """Pairing-link (login scope, 15 min) version of manual-session: same validation and vault."""
-        return await manual_session(body, p)
+    async def pair_session(
+        body: PairSessionPayload,
+        creds: HTTPAuthorizationCredentials | None = Depends(bearer_scheme),
+    ):
+        """Pairing endpoint for browser extension and /pair page (supports token in header or body)."""
+        import re
+        from ..auth.ssid import account_kind
+
+        user_id = _resolve_pair_user(body.token, creds)
+        limited(handshake_limit, user_id)
+        raw = body.ssid.get_secret_value().strip()
+        body.ssid = SecretStr("")
+        m = re.search(r'42\["auth",\s*\{.*\}\]', raw, re.S)
+        if m:
+            raw = m.group(0).strip()
+        detected = account_kind(raw)
+        if detected is None:
+            raise HTTPException(
+                422,
+                {
+                    "error": "invalid_ssid",
+                    "message": 'That is not a complete Pocket Option session line. Copy the full line starting with 42["auth",{...}].',
+                },
+            )
+        target_kind = body.kind or detected
+        if body.kind and detected != body.kind:
+            raise HTTPException(
+                422,
+                {
+                    "error": "kind_mismatch",
+                    "message": f"That session is for a {detected.title()} account, but {body.kind.title()} was selected. Switch to {detected.title()} and try again.",
+                },
+            )
+        await rt.vault.store(user_id, target_kind, raw, {"method": "pair", "derived": False})
+        raw = ""
+        await rt.repo.save_settings(user_id, await rt.repo.get_settings(user_id))
+        await rt.repo.audit(user_id, "tokens_captured", {"kinds": [target_kind], "method": "pair"})
+        connected = None
+        try:
+            await rt.manager.connect_new_sessions(user_id, [target_kind])
+            connected = True
+        except Exception as exc:
+            log.warning("paired session connection check failed: %s", type(exc).__name__)
+            connected = False
+        return {"ok": True, "stored": target_kind, "connected": connected}
 
     @app.post("/auth/manual-session")
     async def manual_session(body: ManualSession, p: Principal = Depends(full)):

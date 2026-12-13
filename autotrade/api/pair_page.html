@@ -2,27 +2,105 @@
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1"><meta name="referrer" content="no-referrer">
 <title>Pair Pocket Option with G-Bot</title>
-<style>body{font:15px/1.45 system-ui,sans-serif;background:#0f1720;color:#e8eef4;margin:0;padding:20px;max-width:520px}
-h1{font-size:20px}ol{padding-left:20px}textarea,select,button{width:100%;box-sizing:border-box;margin:6px 0;padding:10px;
-border-radius:8px;border:1px solid #2a3a4a;background:#18232f;color:inherit;font:inherit}button{background:#2fb37a;border:0;font-weight:600}
-.bad{color:#e5604f}.good{color:#2fb37a}</style></head><body>
-<h1>Pair Pocket Option with G-Bot</h1>
-<ol><li>Open <b>pocketoption.com</b> in this browser and sign in (email, password or Google).</li>
-<li>Copy your session line that starts with <code>42["auth",</code>.</li>
-<li>Paste it below and tap <b>Pair account</b>.</li></ol>
-<select id="kind"><option value="demo">Demo account</option><option value="real">Real account</option></select>
-<textarea id="ssid" rows="5" placeholder='42["auth",{"session":"...","isDemo":1,...}]'></textarea>
-<button id="go">Pair account</button><p id="msg"></p>
+<style>
+body{font:15px/1.45 system-ui,sans-serif;background:#0f1720;color:#e8eef4;margin:0;padding:20px;max-width:520px}
+h1{font-size:20px;margin-bottom:8px}h2{font-size:16px;margin:16px 0 8px;color:#94a3b8}
+ol{padding-left:20px;margin:8px 0}li{margin:4px 0}
+textarea,select,button{width:100%;box-sizing:border-box;margin:6px 0;padding:10px;
+border-radius:8px;border:1px solid #2a3a4a;background:#18232f;color:inherit;font:inherit}
+button{background:#2fb37a;border:0;font-weight:600;cursor:pointer}
+button:hover{background:#269e6b}
+.btn-ext{display:block;text-align:center;background:#3b82f6;color:#ffffff;text-decoration:none;padding:12px;border-radius:8px;font-weight:600;margin:10px 0}
+.btn-ext:hover{background:#2563eb}
+.card{background:#131c26;border:1px solid #233242;border-radius:10px;padding:14px;margin-bottom:18px}
+.divider{display:flex;align-items:center;text-align:center;margin:20px 0;color:#64748b;font-size:12px;font-weight:600;letter-spacing:1px}
+.divider::before,.divider::after{content:'';flex:1;border-bottom:1px solid #233242}
+.divider span{padding:0 10px}
+.ext-banner{padding:10px 14px;border-radius:8px;margin-bottom:12px;font-weight:600;font-size:14px;display:none}
+.bad{color:#e5604f}.good{color:#2fb37a}
+.ext-banner.good{background:#1b4d3e;border:1px solid #2fb37a;color:#ffffff;display:block}
+</style></head><body>
+<h1>🔗 Pair Pocket Option with G-Bot</h1>
+
+<div id="ext-status" class="ext-banner"></div>
+
+<div class="card">
+  <h2 style="margin-top:0;color:#38bdf8">⚡ Automatic Pairing (Kiwi Browser / Chrome)</h2>
+  <p style="margin:6px 0 10px;font-size:14px;color:#cbd5e1">Pair with 1 tap on <b>Kiwi Browser (Android)</b> or desktop Chrome without copying session tokens.</p>
+  <a href="/extension.zip" download="gbot-extension.zip" class="btn-ext">📦 Download G-Bot Extension (.zip)</a>
+  <ol style="font-size:13.5px;color:#94a3b8">
+    <li>Tap <b>Download G-Bot Extension (.zip)</b> above.</li>
+    <li>Open <code>chrome://extensions</code> in Kiwi Browser, toggle <b>Developer mode</b> ON.</li>
+    <li>Tap <b>+ (from .zip)</b> and select <code>gbot-extension.zip</code>.</li>
+    <li>Open <b>pocketoption.com</b> and log in — your bot connects automatically!</li>
+  </ol>
+</div>
+
+<div class="divider"><span>OR PASTE MANUALLY</span></div>
+
+<ol>
+  <li>Open <b>pocketoption.com</b> in this browser and sign in.</li>
+  <li>Copy your session line that starts with <code>42["auth",</code>.</li>
+  <li>Paste it below and tap <b>Pair account</b>.</li>
+</ol>
+
+<select id="kind">
+  <option value="demo">Demo account</option>
+  <option value="real">Real account</option>
+</select>
+<textarea id="ssid" rows="4" placeholder='42["auth",{"session":"...","isDemo":1,...}]'></textarea>
+<button id="go">Pair account</button>
+<p id="msg"></p>
+
 <script nonce="{{NONCE}}">
-const token=new URLSearchParams(location.hash.slice(1)).get("t");history.replaceState(null,"",location.pathname);
-const msg=(t,c)=>{const m=document.getElementById("msg");m.textContent=t;m.className=c||"";};
-if(!token){msg("This pairing link is missing its code. Tap Pair in Browser in Telegram again.","bad");document.getElementById("go").disabled=true;}
-document.getElementById("go").onclick=async()=>{const el=document.getElementById("ssid");let ssid=el.value.trim();
- const m=ssid.match(/42\["auth",\s*\{.*\}\]/s);if(m){ssid=m[0];}
- if(!ssid.startsWith('42["auth"')){msg('Paste the full line starting with 42["auth",','bad');return;}
- msg("Pairing…");try{const r=await fetch(new URL("auth/pair",new URL(".",location.href)),{method:"POST",cache:"no-store",
- headers:{"Authorization":"Bearer "+token,"Content-Type":"application/json"},body:JSON.stringify({kind:document.getElementById("kind").value,ssid})});
- el.value="";if(r.status===401){msg("Pairing link expired. Get a new one in Telegram.","bad");return;}
- const d=await r.json().catch(()=>({}));if(!r.ok){msg((d.detail&&d.detail.message)||"Pairing failed. Check the session line.","bad");return;}
- msg("✅ Account Paired Successfully! You can now return to Telegram.","good");}catch(e){msg("Could not reach G-Bot. Try again.","bad");}};
-</script></body></html>
+const token = new URLSearchParams(location.hash.slice(1)).get("t") || new URLSearchParams(location.search).get("t");
+history.replaceState(null, "", location.pathname);
+const msg = (t, c) => { const m = document.getElementById("msg"); m.textContent = t; m.className = c || ""; };
+
+if (!token) {
+  msg("This pairing link is missing its code. Tap Pair in Browser in Telegram again.", "bad");
+  document.getElementById("go").disabled = true;
+} else {
+  window.postMessage({ type: "GBOT_PAIR_TOKEN", token: token, origin: location.origin }, "*");
+}
+
+if (window.__GBOT_EXTENSION_ACTIVE__) {
+  const b = document.getElementById("ext-status");
+  b.className = "ext-banner good";
+  b.textContent = "⚡ G-Bot Extension Active: Linking account...";
+}
+
+document.getElementById("go").onclick = async () => {
+  const el = document.getElementById("ssid");
+  let ssid = el.value.trim();
+  const m = ssid.match(/42\["auth",\s*\{.*\}\]/s);
+  if (m) ssid = m[0];
+  if (!ssid.startsWith('42["auth"')) {
+    msg('Paste the full line starting with 42["auth",', 'bad');
+    return;
+  }
+  msg("Pairing…");
+  try {
+    const r = await fetch(new URL("api/pair", new URL(".", location.href)), {
+      method: "POST",
+      cache: "no-store",
+      headers: { "Authorization": "Bearer " + token, "Content-Type": "application/json" },
+      body: JSON.stringify({ kind: document.getElementById("kind").value, ssid: ssid, token: token })
+    });
+    el.value = "";
+    if (r.status === 401) {
+      msg("Pairing link expired. Get a new one in Telegram.", "bad");
+      return;
+    }
+    const d = await r.json().catch(() => ({}));
+    if (!r.ok) {
+      msg((d.detail && d.detail.message) || "Pairing failed. Check the session line.", "bad");
+      return;
+    }
+    msg("✅ Account Paired Successfully! You can now return to Telegram.", "good");
+  } catch (e) {
+    msg("Could not reach G-Bot. Try again.", "bad");
+  }
+};
+</script>
+</body></html>

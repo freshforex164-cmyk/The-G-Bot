@@ -15,3 +15,8 @@ Strategy/filter changes are outside this UI-only request.
 - [x] Ephemeral tunnel reachability check with fallback to pairing diagnostics and /at_session guidance.
 - [x] Sync selected asset with autotrade settings when actively trading.
 - [ ] Live VPS/Telegram/broker validation: NOT RUN.
+
+## Browser extension pairing
+- [x] Add Manifest V3 token capture, automatic pairing handoff, ZIP download, manual fallback, and tunnel sync helper.
+- [x] Verify repository tests and JavaScript/shell syntax.
+- [ ] Live Kiwi/Chrome, VPS tunnel, and broker validation (requires operator deployment and browser account access).

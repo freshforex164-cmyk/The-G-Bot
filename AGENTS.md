@@ -22,3 +22,5 @@
 
 - Reset the worker inactivity timer upon asset rotation, rotation rejection, or trade execution, and verify candidate payout before locking; rotation must not cycle before a full inactivity window.
 - Probe ephemeral pairing URLs with DNS reachability before rendering button links, falling back to pairing help and manual SSID capture; dead tunnels must not present broken links.
+
+- Keep the pairing extension isolated in `extension/` and serve its ZIP through the VPS API; validate pairing JWTs before reusing the encrypted per-account session vault, without changing scanner or trading rules.
