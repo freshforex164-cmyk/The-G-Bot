@@ -23,7 +23,7 @@ from .broker import BrokerClient, TradeOutcome, account_is_demo, map_exception
 from .models import DEMO, Decision, TradeRecord, TradingSettings
 from .risk import RiskManager, RiskState
 from .router import display_asset_name, route
-from .rotation import select_open_asset
+from .rotation import scan_and_select_best_asset, select_open_asset
 from .strategy import STRATEGIES, MultiAssetStrategy, Strategy
 
 log = logging.getLogger("autotrade.worker")
@@ -849,7 +849,8 @@ class UserWorker:
                 now = self._clock.monotonic()
                 self._cooldown = {k: v for k, v in self._cooldown.items() if v > now}
                 self._cooldown[old_symbol] = now + ROTATION_COOLDOWN_SECONDS
-                picked = select_open_asset(rows, payouts, old_symbol, original.min_payout, set(self._cooldown))
+                picked = await scan_and_select_best_asset(
+                    broker, rows, payouts, old_symbol, original.min_payout, set(self._cooldown))
                 if picked is None:
                     self._note('no_eligible_rotation_asset')
                     self._rotation_pending = None
@@ -859,7 +860,7 @@ class UserWorker:
                     self._rotation_pending = None
                     self._idle_since = self._clock.monotonic()
                     return None
-                symbol, payout = picked
+                symbol, payout, _score = picked
 
                 # Verify candidate feed and payout availability before locking onto it
                 try:
