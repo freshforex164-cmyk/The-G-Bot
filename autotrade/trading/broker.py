@@ -171,6 +171,27 @@ class PocketOptionBroker:
         except Exception as exc:
             raise map_exception(exc) from None
 
+    async def candle_history(self, asset: str, period: int, lookback: int) -> list[dict]:
+        """Recent closed candles on this connection, timestamps in UTC (used by rotation scoring)."""
+        import time as _time
+        from broker.pocket_option import POCKET_OPTION_TIME_OFFSET_SECONDS as off
+        try:
+            api = self._need()
+            adv = getattr(api, "get_candles_advanced", None)
+            rows = (await adv(asset, period, lookback, int(_time.time()) + off) if callable(adv)
+                    else await api.compile_candles(asset, period, lookback))
+        except Exception as exc:
+            raise map_exception(exc) from None
+        out = []
+        for r in rows or []:
+            if isinstance(r, dict):
+                try:
+                    t = int(float(r.get("timestamp", r.get("time")))) - off
+                except (TypeError, ValueError):
+                    continue
+                out.append({**r, "timestamp": t, "time": t})
+        return out
+
     async def place(self, asset: str, direction: str, amount: float, expiry_seconds: int) -> str:
         api = self._need()
         try:
