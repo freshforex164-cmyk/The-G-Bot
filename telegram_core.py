@@ -1392,6 +1392,8 @@ class SubscriberFanoutNotifier:
         queue, so a slow card fan-out can never make a signal expire before it reaches the bots. Every
         active auto-trader gets every confirmed signal (all scanned assets, not only the chart they chose);
         the auto-trade service's payout router then places the best ones. Idempotent per signal id."""
+        if getattr(signal, "pre_close", False):
+            return None
         if self.autotrade is None or self.roster is None:
             return None
         task = self._dispatches.get(signal.id)

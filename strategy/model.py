@@ -20,6 +20,8 @@ class Signal:
     valid_until: datetime | None = None
     id: str = ""
     status: str = "ACTIVE"
+    pre_close: bool = False
+    candle_time: int | None = None
 
     @property
     def entry_price(self) -> float:

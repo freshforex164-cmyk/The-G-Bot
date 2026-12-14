@@ -200,6 +200,71 @@ class PriceActionStrategy:
         for index, candle in enumerate(history):
             self._process_candle(history[: index + 1], emit=False)
 
+    def _snapshot(self) -> tuple:
+        return (
+            self._last_closed_time,
+            self.regime_name,
+            self.current_regime,
+            self.last_signal_type,
+            self.phase,
+            self.H,
+            self.L,
+            self.pullback_extreme,
+            self.pullback_extreme_time,
+            self._regime_initialized,
+            self._regime_epoch,
+            set(self._fired_levels),
+        )
+
+    def _restore(self, snap: tuple) -> None:
+        (
+            self._last_closed_time,
+            self.regime_name,
+            self.current_regime,
+            self.last_signal_type,
+            self.phase,
+            self.H,
+            self.L,
+            self.pullback_extreme,
+            self.pullback_extreme_time,
+            self._regime_initialized,
+            self._regime_epoch,
+            self._fired_levels,
+        ) = snap
+
+    def on_forming_candle(
+        self,
+        pair: str,
+        candles: Sequence[Candle],
+        forming: Candle,
+        *,
+        asset_name: str,
+        payout: float | None = None,
+    ) -> Signal | None:
+        """Evaluate active forming candle pre-close using exact existing strategy confirmation rules."""
+        if not candles and not forming:
+            return None
+        if self._last_closed_time is not None and forming.time <= self._last_closed_time:
+            return None
+        snapshot = self._snapshot()
+        try:
+            signal = self._process_candle(
+                (*candles, forming),
+                pair=pair,
+                asset_name=asset_name,
+                payout=payout,
+                emit=True,
+            )
+            if signal is None:
+                self._restore(snapshot)
+                return None
+            signal.pre_close = True
+            signal.candle_time = forming.time
+            return signal
+        except Exception:
+            self._restore(snapshot)
+            raise
+
     def on_closed_candles(
         self,
         pair: str,

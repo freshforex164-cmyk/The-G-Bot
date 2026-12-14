@@ -37,6 +37,7 @@ class PairScanState:
     first_tick: asyncio.Event = field(default_factory=asyncio.Event)
     latest_price: float | None = None
     latest_tick_at: datetime | None = None
+    signaled_candle_times: set[int] = field(default_factory=set)
 
 
 class SignalScanner:
@@ -487,16 +488,46 @@ class SignalScanner:
                     "Signal outcome candle update failed (%s).", type(exc).__name__
                 )
         if closed is not None and not self._paused:
-            signal = state.strategy.on_closed_candles(
-                symbol,
-                tuple(state.candles.closed),
-                asset_name=state.asset.display_name,
-                payout=None,
-            )
-            if signal is not None:
-                self._spawn(
-                    self._publish_with_live_payout(signal), f"signal-{symbol}"
+            if closed.time not in state.signaled_candle_times:
+                signal = state.strategy.on_closed_candles(
+                    symbol,
+                    tuple(state.candles.closed),
+                    asset_name=state.asset.display_name,
+                    payout=None,
                 )
+                if signal is not None:
+                    signal.pre_close = False
+                    signal.candle_time = closed.time
+                    state.signaled_candle_times.add(closed.time)
+                    if len(state.signaled_candle_times) > 100:
+                        state.signaled_candle_times = set(sorted(state.signaled_candle_times)[-50:])
+                    self._spawn(
+                        self._publish_with_live_payout(signal), f"signal-{symbol}"
+                    )
+        elif not self._paused:
+            # 5-second pre-close evaluation for Signal mode (timeframe - 5s mark)
+            forming = state.candles.forming_candle
+            if forming is not None:
+                tick_epoch = _normalize_broker_timestamp(tick.get("timestamp", tick.get("time")))
+                elapsed = tick_epoch - forming.time
+                tf = state.candles.period_seconds
+                if tf - 5 <= elapsed < tf and forming.time not in state.signaled_candle_times:
+                    pre_signal = state.strategy.on_forming_candle(
+                        symbol,
+                        tuple(state.candles.closed),
+                        forming,
+                        asset_name=state.asset.display_name,
+                        payout=None,
+                    )
+                    if pre_signal is not None:
+                        pre_signal.pre_close = True
+                        pre_signal.candle_time = forming.time
+                        state.signaled_candle_times.add(forming.time)
+                        if len(state.signaled_candle_times) > 100:
+                            state.signaled_candle_times = set(sorted(state.signaled_candle_times)[-50:])
+                        self._spawn(
+                            self._publish_with_live_payout(pre_signal), f"signal-{symbol}"
+                        )
 
     async def _publish_with_live_payout(self, signal: Signal) -> None:
         signal.payout = await self.live_payout(signal.pair)

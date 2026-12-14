@@ -172,7 +172,7 @@ class CandleBuilder:
                 low=price,
                 close=price,
             )
-            self._current_partial = timestamp != bucket_time and self._latest_closed_time != bucket_time - 60
+            self._current_partial = timestamp != bucket_time and self._latest_closed_time != bucket_time - self.period_seconds
             return None
 
         if bucket_time < self.current.time:
@@ -193,7 +193,7 @@ class CandleBuilder:
             low=price,
             close=price,
         )
-        self._current_partial = bucket_time != closed_candle.time + 60
+        self._current_partial = bucket_time != closed_candle.time + self.period_seconds
         if was_partial:
             return None
         self.closed.append(closed_candle)
@@ -203,7 +203,7 @@ class CandleBuilder:
     def close_due(self, broker_now: float) -> Candle | None:
         """Close a complete minute without waiting for a tick from the next minute."""
         candle = self.current
-        if candle is None or broker_now < candle.time + 60:
+        if candle is None or broker_now < candle.time + self.period_seconds:
             return None
         self.current = None
         if self._current_partial:

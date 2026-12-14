@@ -29,6 +29,7 @@ class PriceActionExecution:
         self.candles = CandleBuilder(clock=self.clock.now)
         self.strategy = PriceActionStrategy()
         self._last_received = None
+        self._symbol: str | None = None
 
     def required_symbols(self, s: TradingSettings) -> tuple[str, ...]:
         return (s.symbol_otc,)
@@ -40,6 +41,13 @@ class PriceActionExecution:
         return max(0.01, min(1.0, (int(now) // 60 + 1) * 60 - now))
 
     def on_tick(self, ticks: dict[str, Tick | None], s: TradingSettings) -> Decision | None:
+        if self._symbol is None:
+            self._symbol = s.symbol_otc
+        elif self._symbol != s.symbol_otc:
+            self._symbol = s.symbol_otc
+            self.candles = CandleBuilder(clock=self.clock.now)
+            self.strategy = PriceActionStrategy()
+            self._last_received = None
         tick = ticks.get(s.symbol_otc)
         closed = None
         if tick is not None and tick.broker_time is not None and tick.received_at != self._last_received:
