@@ -8,39 +8,14 @@ Gold OTC) come first; then arrival order."""
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from market_assets import CATALOG
 
 from .models import Decision
 
 # Pocket Option symbols: Brent Oil OTC, Gold OTC.
 PRIORITY_ASSETS: tuple[str, ...] = ("UKBrent_otc", "XAUUSD_otc")
-ROTATION_CANDIDATES: tuple[str, ...] = (
-    "UKBrent_otc",
-    "XAUUSD_otc",
-    "EURUSD_otc",
-    "GBPUSD_otc",
-    "USDJPY_otc",
-    "AUDCAD_otc",
-    "EURJPY_otc",
-    "AUDUSD_otc",
-    "USDCAD_otc",
-    "USDCHF_otc",
-    "EURGBP_otc",
-    "NZDUSD_otc",
-)
-ASSET_DISPLAY_NAMES: dict[str, str] = {
-    "UKBrent_otc": "Brent Oil OTC",
-    "XAUUSD_otc": "Gold OTC",
-    "EURUSD_otc": "EUR/USD OTC",
-    "GBPUSD_otc": "GBP/USD OTC",
-    "USDJPY_otc": "USD/JPY OTC",
-    "AUDCAD_otc": "AUD/CAD OTC",
-    "EURJPY_otc": "EUR/JPY OTC",
-    "AUDUSD_otc": "AUD/USD OTC",
-    "USDCAD_otc": "USD/CAD OTC",
-    "USDCHF_otc": "USD/CHF OTC",
-    "EURGBP_otc": "EUR/GBP OTC",
-    "NZDUSD_otc": "NZD/USD OTC",
-}
+ROTATION_CANDIDATES: tuple[str, ...] = tuple(a.symbol for a in CATALOG if a.symbol)
+ASSET_DISPLAY_NAMES: dict[str, str] = {a.symbol: a.name for a in CATALOG if a.symbol}
 
 
 @dataclass(frozen=True)
@@ -83,7 +58,7 @@ def route(decisions: list[Decision], payouts: dict[str, int | None], min_payout:
         p = payouts.get(d.asset)
         if p is None:
             rejected.append((d, "payout_unavailable", None))
-        elif p < min_payout:
+        elif p < max(80, min_payout):
             rejected.append((d, "payout_below_minimum", p))
         else:
             eligible.append((-int(p), priority(d.asset), i, d))
@@ -100,22 +75,24 @@ def select_next_asset(
     *,
     exclude: str,
     min_payout: int = 80,
+    catalog_symbols: set | frozenset | None = None,
 ) -> tuple[str, int] | None:
     """Pick the highest-paying open asset (>= min_payout), excluding ``exclude``.
 
     Tie-breaker: PRIORITY_ASSETS (Brent Oil OTC, Gold OTC) first, then symbol order.
     """
+    if catalog_symbols is None:
+        catalog_symbols = frozenset(ROTATION_CANDIDATES)
     floor = max(80, int(min_payout))
     candidates: list[tuple[int, int, str, int]] = []
     for sym, raw in payouts.items():
         if not sym or sym == exclude or raw is None:
             continue
-        try:
-            p = int(raw)
-        except (TypeError, ValueError):
+        if sym not in catalog_symbols:
             continue
-        if p < floor:
+        if isinstance(raw, bool) or not isinstance(raw, (int, float)) or not floor <= raw <= 100:
             continue
+        p = int(raw)
         candidates.append((-p, priority(sym), sym, p))
     if not candidates:
         return None

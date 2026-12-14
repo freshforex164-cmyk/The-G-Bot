@@ -344,7 +344,7 @@ class SignalScanner:
                 await self._drop_stream(old_symbol)
         return asset
 
-    async def auto_select_best(self, chat_id: int, *, max_candidates: int = 8):
+    async def auto_select_best(self, chat_id: int, *, max_candidates: int | None = None):
         """Score open assets with payout >= 80% on their last ~20 closed 1-minute candles and select
         the best one for this chat. Returns (MarketAsset, AssetScore) or None."""
         from data.asset_selector import AssetScore, best_asset, score_candles
@@ -363,13 +363,18 @@ class SignalScanner:
         exclude = set(exclude_ids) if (exclude_ids := getattr(self, "auto_select_cooldown", None)) else set()
         pool = sorted(
             (a for a in self.asset_matches.values()
-             if a.is_open and (a.payout or 0) >= 80 and a.catalog_id not in exclude),
-            key=lambda a: -(a.payout or 0))[:max_candidates]
+             if a.is_open and 80 <= (a.payout or 0) <= 100 and a.catalog_id not in exclude),
+            key=lambda a: -(a.payout or 0))
+        if max_candidates is not None:
+            pool = pool[:max_candidates]
         tf = STRATEGY_SETTINGS.timeframe_seconds
 
+        # Score every qualifying market, but bound requests rather than excluding lower payouts.
+        slots = asyncio.Semaphore(4)
         async def one(asset):
             try:
-                rows = await asyncio.wait_for(self.broker.candle_history(asset.symbol, tf, tf * 25), timeout=8)
+                async with slots:
+                    rows = await asyncio.wait_for(self.broker.candle_history(asset.symbol, tf, tf * 25), timeout=8)
                 builder = CandleBuilder(period_seconds=tf, max_candles=30)
                 builder.seed(rows)
                 t, r, p, total = score_candles(tuple(builder.closed), asset.payout or 0)

@@ -35,11 +35,11 @@ class ScoringTests(unittest.TestCase):
 
 
 class RotationCooldownTests(unittest.TestCase):
-    rows = [{"symbol": "AAA_otc", "is_open": True}, {"symbol": "BBB_otc", "is_open": True}]
+    rows = [{"symbol": "AUDCAD_otc", "is_open": True}, {"symbol": "CADJPY_otc", "is_open": True}]
 
     def test_cooling_asset_is_skipped(self):
-        payouts = {"AAA_otc": 92, "BBB_otc": 85}
-        self.assertEqual(select_open_asset(self.rows, payouts, "XXX", 80, {"AAA_otc"}), ("BBB_otc", 85))
+        payouts = {"AUDCAD_otc": 92, "CADJPY_otc": 85}
+        self.assertEqual(select_open_asset(self.rows, payouts, "XXX", 80, {"AUDCAD_otc"}), ("CADJPY_otc", 85))
 
     def test_payout_under_80_never_chosen(self):
-        self.assertIsNone(select_open_asset(self.rows, {"AAA_otc": 79, "BBB_otc": 70}, "XXX", 80))
+        self.assertIsNone(select_open_asset(self.rows, {"AUDCAD_otc": 79, "CADJPY_otc": 70}, "XXX", 80))

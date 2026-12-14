@@ -24,6 +24,10 @@ class SettingsTests(unittest.TestCase):
         self.assertFalse(s.live_confirmed)
         s.validate(CFG)
 
+    def test_standard_asset_can_be_selected_without_changing_legacy_slot_names(self):
+        s = TradingSettings(symbol_real="EURUSD", symbol_otc="EURUSD")
+        self.assertEqual(s.validate(CFG).symbol_otc, "EURUSD")
+
     def test_live_without_confirmation_is_invalid(self):
         with self.assertRaises(SettingsError):
             TradingSettings(mode="live").validate(CFG)
@@ -37,7 +41,7 @@ class SettingsTests(unittest.TestCase):
         bad = [dict(stake=0.5), dict(stake=101), dict(expiry_seconds=5), dict(max_concurrent=6),
                dict(daily_stop_loss=0), dict(daily_take_profit=-1), dict(cooldown_seconds=1),
                dict(min_payout=10), dict(stake=20, daily_stop_loss=10),
-               dict(symbol_real="EURUSD", symbol_otc="EURUSD"), dict(symbol_otc="bad symbol!")]
+               dict(symbol_otc="bad symbol!")]
         for change in bad:
             with self.subTest(change=change), self.assertRaises(SettingsError):
                 TradingSettings(**change).validate(CFG)

@@ -59,8 +59,8 @@ class RiskManager:
         return OK
 
     def check_payout(self, s: TradingSettings, payout: int | None) -> Verdict:
-        if payout is None:
+        if isinstance(payout, bool) or not isinstance(payout, (int, float)) or not 0 <= payout <= 100:
             return Verdict(False, "payout_unavailable")
-        if payout < s.min_payout:
+        if payout < max(80, s.min_payout):
             return Verdict(False, "payout_below_minimum")
         return OK

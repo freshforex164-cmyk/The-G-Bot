@@ -5,7 +5,8 @@
       "assets": [
         {
           "id": "aed-cny",
-          "name": "AED/CNY"
+          "name": "AED/CNY",
+          "symbol": "AEDCNY"
         },
         {
           "id": "aud-cad",
@@ -34,7 +35,8 @@
         },
         {
           "id": "eur-nzd",
-          "name": "EUR/NZD"
+          "name": "EUR/NZD",
+          "symbol": "EURNZD"
         },
         {
           "id": "gbp-usd",
@@ -43,47 +45,58 @@
         },
         {
           "id": "kes-usd",
-          "name": "KES/USD"
+          "name": "KES/USD",
+          "symbol": "KESUSD"
         },
         {
           "id": "mad-usd",
-          "name": "MAD/USD"
+          "name": "MAD/USD",
+          "symbol": "MADUSD"
         },
         {
           "id": "ngn-usd",
-          "name": "NGN/USD"
+          "name": "NGN/USD",
+          "symbol": "NGNUSD"
         },
         {
           "id": "nzd-usd",
-          "name": "NZD/USD"
+          "name": "NZD/USD",
+          "symbol": "NZDUSD"
         },
         {
           "id": "qar-cny",
-          "name": "QAR/CNY"
+          "name": "QAR/CNY",
+          "symbol": "QARCNY"
         },
         {
           "id": "sar-cny",
-          "name": "SAR/CNY"
+          "name": "SAR/CNY",
+          "symbol": "SARCNY"
         },
         {
           "id": "usd-bdt",
-          "name": "USD/BDT"
+          "name": "USD/BDT",
+          "symbol": "USDBDT"
         },
         {
           "id": "usd-clp",
-          "name": "USD/CLP"
+          "name": "USD/CLP",
+          "symbol": "USDCLP"
         },
         {
           "id": "usd-inr",
-          "name": "USD/INR"
+          "name": "USD/INR",
+          "symbol": "USDINR"
         },
         {
           "id": "usd-vnd",
-          "name": "USD/VND"
+          "name": "USD/VND",
+          "symbol": "USDVND"
         },
         {
           "id": "yer-usd",
-          "name": "YER/USD"
+          "name": "YER/USD",
+          "symbol": "YERUSD"
         },
         {
           "id": "eur-usd",
@@ -92,7 +105,8 @@
         },
         {
           "id": "omr-cny",
-          "name": "OMR/CNY"
+          "name": "OMR/CNY",
+          "symbol": "OMRCNY"
         },
         {
           "id": "aed-cny-otc",
@@ -166,7 +180,8 @@
         },
         {
           "id": "usd-bdt-otc",
-          "name": "USD/BDT OTC"
+          "name": "USD/BDT OTC",
+          "symbol": "USDBDT_otc"
         },
         {
           "id": "usd-clp-otc",

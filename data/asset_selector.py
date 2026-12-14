@@ -24,9 +24,9 @@ class AssetScore:
 
 def score_candles(candles: Sequence[Candle], payout: float) -> tuple[int, int, int, int]:
     """(trend, rhythm, payout_points, total). Payout under 80% or too little history scores 0."""
-    p = int(round(payout))
-    if p < MIN_PAYOUT:
+    if isinstance(payout, bool) or not isinstance(payout, (int, float)) or not MIN_PAYOUT <= payout <= 100:
         return 0, 0, 0, 0
+    p = int(payout)
     payout_points = min(20, (p - MIN_PAYOUT))
     recent = list(candles)[-LOOKBACK:]
     n = len(recent)

@@ -99,8 +99,6 @@ class TradingSettings:
                 bad(f"{name} is not a valid symbol")
         if not isinstance(self.follow_signals, bool):
             bad("follow_signals must be true or false")
-        if self.symbol_real == self.symbol_otc:
-            bad("symbol_real and symbol_otc must differ")
         if not isinstance(self.route_assets, tuple) or len(self.route_assets) > 4:
             bad("route_assets takes at most 4 symbols")
         for v in self.route_assets:

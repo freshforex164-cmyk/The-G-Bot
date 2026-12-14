@@ -38,7 +38,7 @@ TRADE_EXPIRY_SECONDS = 60
 PRE_ORDER_BALANCE_TIMEOUT = 2.5
 INACTIVITY_SECONDS = 300
 ROTATION_COOLDOWN_SECONDS = 900   # a rotated-away asset is skipped for 15 minutes
-PAYOUT_CHECK_SECONDS = 30
+PAYOUT_CHECK_SECONDS = 15
 PAYOUT_FLOOR = 80
 # Skips that are normal while following every GBot signal: counted in /at_status, no Telegram message (otherwise
 # each skipped signal would reach the chat as a buy/sell text, which Auto-Trade mode must not send).
@@ -97,7 +97,7 @@ class StakeTracker:
             if asset:
                 count = self.asset_losses.get(asset, 0) + 1
                 self.asset_losses[asset] = count
-                if count >= 2:
+                if count >= 3:
                     return True
             return False
         if outcome == "draw":
@@ -182,6 +182,8 @@ class UserWorker:
         self._idle_since = self._clock.monotonic()
         self._cooldown: dict[str, float] = {}         # symbol -> monotonic time it may be traded again
         self._payout_checked_at = self._clock.monotonic()
+        self._low_payout_count: int = 0
+        self._low_payout_since: float | None = None
         self._alerted_reason: str | None = None       # actionable skip already told to the user
 
     # -- control ------------------------------------------------------------------------------
@@ -200,6 +202,8 @@ class UserWorker:
             self.stakes.reset_asset_losses()
             self._pending.clear()
             self._idle_since = self._clock.monotonic()
+            self._low_payout_count = 0
+            self._low_payout_since = None
         self.settings = s
         if self._wake is not None:
             self._wake.set()
@@ -210,13 +214,14 @@ class UserWorker:
             return False
         self.rotation = None
         self._idle_since = self._clock.monotonic()
-        text = asset_switched_text(old_asset=change['old_name'], new_asset=display_asset_name(asset),
-                                   payout=change['payout'])
-        if change['reason'] != 'loss':
-            text = text.replace('Loss limit reached', {'win': 'Martingale cycle completed',
-                                                       'payout': 'Payout dropped below 80%'}.get(
-                                    change['reason'], '5-minute inactivity limit reached'))
-        self._alert(text)
+        if not change.get('alerted'):
+            text = asset_switched_text(old_asset=change['old_name'], new_asset=display_asset_name(asset),
+                                       payout=change['payout'])
+            if change['reason'] != 'loss':
+                text = text.replace('Loss limit reached', {'win': 'Martingale cycle completed',
+                                                           'payout': 'Payout dropped below 80%'}.get(
+                                        change['reason'], '5-minute inactivity limit reached'))
+            self._alert(text)
         if self._wake is not None:
             self._wake.set()
         return True
@@ -258,7 +263,6 @@ class UserWorker:
             return "not_running"
         if not self.settings.follow_signals:
             return "follow_signals_off"
-        self._idle_since = self._clock.monotonic()
         if d.signal_id and d.signal_id in self._seen:
             return "duplicate"
         if self._expired(d):
@@ -266,6 +270,8 @@ class UserWorker:
         if d.signal_id:
             self._seen.append(d.signal_id)
         self.signals_received += 1
+        if d.asset == (self._selected_asset or self.settings.symbol_otc):
+            self._idle_since = self._clock.monotonic()
         self._pending.append(d)
         if self._wake is not None:
             self._wake.set()
@@ -410,15 +416,15 @@ class UserWorker:
             while not self._stop.is_set():
                 s = self.settings
                 if not self._trackers and not self._is_halted() and self.status == WorkerStatus.RUNNING:
-                    if not self.rotation and not self._rotation_pending and self._clock.monotonic() - self._idle_since >= INACTIVITY_SECONDS:
+                    if not self._rotation_pending and self._clock.monotonic() - self._idle_since >= INACTIVITY_SECONDS:
                         old = self._selected_asset or s.symbol_otc
                         self._rotation_pending = (old, display_asset_name(old), 'idle')
-                    if not self.rotation and not self._rotation_pending:
+                    if not self._rotation_pending:
                         await self._check_payout_floor(broker, s)
                     if self._rotation_pending and self._clock.monotonic() >= self._rotation_retry_at:
                         await self._rotate_asset(broker, *self._rotation_pending)
                         s = self.settings
-                if self._rotation_pending or self.rotation:
+                if self._rotation_pending:
                     # Yield while a switch is pending; a bare continue starves the event loop.
                     await asyncio.sleep(0.05)   # keep queued signals; just let other tasks run
                     continue
@@ -451,7 +457,7 @@ class UserWorker:
                     if self._rotation_pending and self._clock.monotonic() >= self._rotation_retry_at:
                         await self._rotate_asset(broker, *self._rotation_pending)
                         s = self.settings
-                    if self._rotation_pending or self.rotation:
+                    if self._rotation_pending:
                         await asyncio.sleep(0.05)
                         continue
                     if follow:
@@ -609,7 +615,7 @@ class UserWorker:
     async def _try_trade(self, broker: BrokerClient, d: Decision, s: TradingSettings, symbols: tuple[str, ...],
                          *, pushed: bool = False, payout: int | None = None) -> None:
         async with self._execution_lock:
-            if self._rotation_pending or self.rotation or s != self.settings:
+            if self._rotation_pending or s != self.settings:
                 self._note('asset_rotation_pending')
                 return
             if self._selected_asset and d.asset != self._selected_asset:
@@ -810,14 +816,25 @@ class UserWorker:
         except asyncio.CancelledError:
             raise
         except Exception:
+            self._low_payout_count = 0
+            self._low_payout_since = None
             return                      # unknown payout never forces a switch
-        if isinstance(payout, (int, float)) and not isinstance(payout, bool) and payout < PAYOUT_FLOOR:
-            self._rotation_pending = (asset, display_asset_name(asset), 'payout')
+        if isinstance(payout, (int, float)) and not isinstance(payout, bool) and 0 <= payout < PAYOUT_FLOOR:
+            self._low_payout_count += 1
+            if self._low_payout_since is None:
+                self._low_payout_since = now
+            if self._low_payout_count >= 2 or (now - self._low_payout_since >= 15.0):
+                self._rotation_pending = (asset, display_asset_name(asset), 'payout')
+                self._low_payout_count = 0
+                self._low_payout_since = None
+        else:
+            self._low_payout_count = 0
+            self._low_payout_since = None
 
     async def _rotate_asset(self, broker: BrokerClient, old_symbol: str, old_name: str, reason: str = 'loss') -> str | None:
         """Read once, persist once, then announce success."""
         async with self._execution_lock:
-            if self._stop.is_set() or self._trackers or self.rotation:
+            if self._stop.is_set() or self._trackers:
                 return None
             self._rotation_retry_at = self._clock.monotonic() + 10
             original = self.settings
@@ -847,7 +864,8 @@ class UserWorker:
                 # Verify candidate feed and payout availability before locking onto it
                 try:
                     check_payout = await asyncio.wait_for(broker.payout(symbol), timeout=3.0)
-                    if check_payout is None or (isinstance(check_payout, (int, float)) and check_payout < original.min_payout):
+                    if (isinstance(check_payout, bool) or not isinstance(check_payout, (int, float))
+                            or not max(PAYOUT_FLOOR, original.min_payout) <= check_payout <= 100):
                         self._note('candidate_payout_unavailable')
                         self._cooldown[symbol] = now + 120
                         self._rotation_pending = None
@@ -872,8 +890,17 @@ class UserWorker:
                 self.stakes.reset_asset_losses()
                 self._pending.clear()
                 self._rotation_pending = None
-                self.rotation = None
+                self.rotation = {
+                    'old_asset': old_symbol,
+                    'old_name': old_name,
+                    'asset': symbol,
+                    'payout': payout,
+                    'reason': reason,
+                    'alerted': True,
+                }
                 self._idle_since = self._clock.monotonic()
+                self._low_payout_count = 0
+                self._low_payout_since = None
                 text = asset_switched_text(old_asset=old_name, new_asset=display_asset_name(symbol), payout=payout)
                 if reason != 'loss':
                     text = text.replace('Loss limit reached', {'win': 'Martingale cycle completed',

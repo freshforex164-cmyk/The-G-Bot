@@ -31,7 +31,7 @@ class AssetRotationLogicTests(unittest.TestCase):
             select_next_asset({"EURUSD_otc": 79, "GBPUSD_otc": 70}, exclude="USDJPY_otc", min_payout=80)
         )
 
-    def test_fixed_mode_triggers_after_two_consecutive_losses_per_asset(self):
+    def test_fixed_mode_triggers_after_three_consecutive_losses_per_asset(self):
         s = TradingSettings(stake_mode="fixed", stake=2.0)
         t = StakeTracker()
         self.assertFalse(t.record(s, "loss", asset="EURUSD_otc"))
@@ -39,7 +39,8 @@ class AssetRotationLogicTests(unittest.TestCase):
         # Win resets consecutive losses on that asset
         self.assertFalse(t.record(s, "win", asset="EURUSD_otc"))
         self.assertEqual(t.asset_losses["EURUSD_otc"], 0)
-        # Two consecutive losses on EURUSD_otc triggers rotation
+        # Three consecutive losses on EURUSD_otc triggers rotation
+        self.assertFalse(t.record(s, "loss", asset="EURUSD_otc"))
         self.assertFalse(t.record(s, "loss", asset="EURUSD_otc"))
         self.assertTrue(t.record(s, "loss", asset="EURUSD_otc"))
         # Resetting clears counter
@@ -103,12 +104,12 @@ class WorkerAssetRotationTests(unittest.IsolatedAsyncioTestCase):
         finally:
             await e.rt.manager.stop("u", drain=False)
 
-    async def test_fixed_mode_2_consecutive_losses_rotates_asset_and_resets_counter(self):
+    async def test_fixed_mode_3_consecutive_losses_rotates_asset_and_resets_counter(self):
         e = Env()
         await e.add_user("u", kinds=("demo",))
         world = e.world("u")
         world.balance = 100.0
-        world.results.extend(["loss", "loss"])
+        world.results.extend(["loss", "loss", "loss"])
         world.payout = 85
         world.payouts = {
             "EURUSD_otc": 90,
@@ -128,7 +129,13 @@ class WorkerAssetRotationTests(unittest.IsolatedAsyncioTestCase):
             # Advance clock past cooldown and send 2nd trade on EURUSD_otc
             e.clock.advance(10)
             await e.rt.manager.submit_signal("u", Decision("EURUSD_otc", "PUT", 60, "Downtrend Pullback", {"asset_name": "EUR/USD OTC", "signal_id": "s2"}))
-            self.assertTrue(await wait_until(lambda: len(world.placed) == 2 and w.settings.symbol_otc == "XAUUSD_otc"))
+            self.assertTrue(await wait_until(lambda: len(world.placed) == 2 and not w._trackers))
+            self.assertEqual(w.settings.symbol_otc, "EURUSD_otc")
+            self.assertEqual(w.stakes.asset_losses.get("EURUSD_otc"), 2)
+            # Advance clock past cooldown and send 3rd trade on EURUSD_otc -> triggers rotation
+            e.clock.advance(10)
+            await e.rt.manager.submit_signal("u", Decision("EURUSD_otc", "CALL", 60, "Uptrend Pullback", {"asset_name": "EUR/USD OTC", "signal_id": "s3"}))
+            self.assertTrue(await wait_until(lambda: len(world.placed) == 3 and w.settings.symbol_otc == "XAUUSD_otc"))
             self.assertEqual(w.stakes.asset_losses.get("EURUSD_otc", 0), 0)
             self.assertEqual(w.stakes.asset_losses.get("XAUUSD_otc", 0), 0)
             alerts = [text for _, text in e.rt.notifier.sent]
