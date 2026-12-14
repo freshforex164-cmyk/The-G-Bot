@@ -1,15 +1,17 @@
-// G-Bot Pairing Extension - Pocket Option Content Script
+// G-Bot Pairing Extension - Pocket Option Content Script (Isolated Execution World)
 (() => {
-  // Inject the page-level WebSocket interceptor
-  try {
-    const script = document.createElement('script');
-    script.src = chrome.runtime.getURL('injected.js');
-    script.onload = function () {
-      this.remove();
-    };
-    (document.head || document.documentElement).appendChild(script);
-  } catch (e) {
-    console.error('[G-Bot Extension] Failed to inject WebSocket hook:', e);
+  // Check if declarative MAIN-world hook is active; inject fallback if browser didn't run it
+  if (!window.__gbot_ws_hook_installed) {
+    try {
+      const script = document.createElement('script');
+      script.src = chrome.runtime.getURL('injected.js');
+      script.onload = function () {
+        this.remove();
+      };
+      (document.head || document.documentElement).appendChild(script);
+    } catch (e) {
+      console.warn('[G-Bot Extension] Fallback injection note:', e);
+    }
   }
 
   // Listen for auth frame captured in the page context
@@ -19,6 +21,8 @@
       chrome.runtime.sendMessage({
         type: 'CAPTURED_AUTH_FRAME',
         frame: event.data.frame,
+        kind: event.data.kind,
+        uid: event.data.uid,
         url: window.location.href
       });
     }

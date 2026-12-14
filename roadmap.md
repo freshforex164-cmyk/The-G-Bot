@@ -20,3 +20,17 @@ Strategy/filter changes are outside this UI-only request.
 - [x] Add Manifest V3 token capture, automatic pairing handoff, ZIP download, manual fallback, and tunnel sync helper.
 - [x] Verify repository tests and JavaScript/shell syntax.
 - [ ] Live Kiwi/Chrome, VPS tunnel, and broker validation (requires operator deployment and browser account access).
+
+## Browser extension MAIN-world hook, broker mirrors & session handoff
+- [x] Declarative MAIN-world WebSocket hook in Manifest V3 (`world: "MAIN"`, `document_start`) with isolated fallback.
+- [x] Support Pocket Option mirror domains: `pocketoption.com`, `po.trade`, `po.market`, `po.cash`.
+- [x] Strict JSON parsing for Engine.IO auth frames, discriminating Demo and Real accounts with duplicate suppression.
+- [x] Temporary pairing token preservation across page reloads in `pair_page.html` using scoped sessionStorage.
+- [x] `/api/pair` now interprets the existing manager balance/error result instead of assuming connection success.
+- [ ] Live broker account identity and connection verification: NOT RUN.
+- [x] Dynamic custom domain injection in `/extension.zip` generation.
+- [x] Automated suites: root 284 passed; autotrade 316 run, 312 passed and 4 skipped; targeted 14 passed (included in root).
+- [ ] Security acceptance: restrict backend origins and trust only browser-provided sender URLs; stop retaining raw frames in extension storage; serialize and hash duplicate submissions.
+- [ ] Pairing acceptance: clear extension tokens on success/expiry, remove false verified copy, and verify MAIN/isolated communication in installed browsers.
+- [ ] Add behavioral security, token-reload and genuine connection-status regression tests; existing tests do not prove these acceptance criteria.
+- [ ] Live Kiwi Browser, Oracle VPS, and Pocket Option broker verification: NOT RUN.

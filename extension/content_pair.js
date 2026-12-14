@@ -19,6 +19,14 @@
     if (params.has('t')) {
       return params.get('t');
     }
+    // 3. Check sessionStorage preserved across page navigation/reloads
+    try {
+      const saved = sessionStorage.getItem('gbot_pair_token');
+      const savedAt = parseInt(sessionStorage.getItem('gbot_pair_saved_at') || '0', 10);
+      if (saved && (Date.now() - savedAt < 15 * 60 * 1000)) {
+        return saved;
+      }
+    } catch (e) {}
     return null;
   }
 
@@ -30,6 +38,7 @@
       banner.textContent = '⚡ G-Bot Extension Detected: Auto-pairing active!';
       banner.className = 'ext-banner good';
     }
+    window.postMessage({ type: 'GBOT_EXT_READY' }, '*');
   }
 
   function linkToken(token) {
@@ -97,7 +106,7 @@
     linkToken(token);
   }
 
-  // Also listen for postMessage from pair_page.html in case hash was cleared
+  // Also listen for postMessage from pair_page.html
   window.addEventListener('message', (event) => {
     if (event.source !== window || !event.data) return;
     if (event.data.type === 'GBOT_PAIR_TOKEN' && event.data.token) {

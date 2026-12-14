@@ -24,3 +24,5 @@
 - Probe ephemeral pairing URLs with DNS reachability before rendering button links, falling back to pairing help and manual SSID capture; dead tunnels must not present broken links.
 
 - Keep the pairing extension isolated in `extension/` and serve its ZIP through the VPS API; validate pairing JWTs before reusing the encrypted per-account session vault, without changing scanner or trading rules.
+
+- Register WebSocket hooks declaratively in the MAIN world at document_start across all Pocket Option broker mirrors; parse Engine.IO auth payloads strictly to isolate Demo and Real sessions without secret leaks.

@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "G-Bot Session Linker",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "Seamlessly link your Pocket Option session with your G-Bot auto-trade engine.",
   "permissions": [
     "storage",
@@ -10,6 +10,12 @@
   "host_permissions": [
     "https://pocketoption.com/*",
     "https://*.pocketoption.com/*",
+    "https://po.trade/*",
+    "https://*.po.trade/*",
+    "https://po.market/*",
+    "https://*.po.market/*",
+    "https://po.cash/*",
+    "https://*.po.cash/*",
     "https://*.trycloudflare.com/*",
     "http://127.0.0.1/*",
     "http://localhost/*"
@@ -27,24 +33,59 @@
         "http://127.0.0.1/*",
         "http://localhost/*"
       ],
-      "js": ["content_pair.js"],
+      "js": [
+        "content_pair.js"
+      ],
       "run_at": "document_start"
     },
     {
       "matches": [
         "https://pocketoption.com/*",
-        "https://*.pocketoption.com/*"
+        "https://*.pocketoption.com/*",
+        "https://po.trade/*",
+        "https://*.po.trade/*",
+        "https://po.market/*",
+        "https://*.po.market/*",
+        "https://po.cash/*",
+        "https://*.po.cash/*"
       ],
-      "js": ["content_po.js"],
+      "js": [
+        "injected.js"
+      ],
+      "run_at": "document_start",
+      "world": "MAIN"
+    },
+    {
+      "matches": [
+        "https://pocketoption.com/*",
+        "https://*.pocketoption.com/*",
+        "https://po.trade/*",
+        "https://*.po.trade/*",
+        "https://po.market/*",
+        "https://*.po.market/*",
+        "https://po.cash/*",
+        "https://*.po.cash/*"
+      ],
+      "js": [
+        "content_po.js"
+      ],
       "run_at": "document_start"
     }
   ],
   "web_accessible_resources": [
     {
-      "resources": ["injected.js"],
+      "resources": [
+        "injected.js"
+      ],
       "matches": [
         "https://pocketoption.com/*",
-        "https://*.pocketoption.com/*"
+        "https://*.pocketoption.com/*",
+        "https://po.trade/*",
+        "https://*.po.trade/*",
+        "https://po.market/*",
+        "https://*.po.market/*",
+        "https://po.cash/*",
+        "https://*.po.cash/*"
       ]
     }
   ]

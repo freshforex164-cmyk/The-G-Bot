@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import asyncio
+import json
+import os
 import contextlib
 import io
 import zipfile
@@ -492,12 +494,32 @@ def create_app(rt: Runtime, auth: Callable[..., Principal] | None = None, *,
         """Download the G-Bot pairing browser extension as a zip file for Kiwi Browser / Chrome."""
         if not EXTENSION_DIR.is_dir():
             raise HTTPException(404, "Extension directory not found")
+        public_url = os.getenv("AUTOTRADE_PUBLIC_URL", "").strip()
+        custom_origin = None
+        if public_url:
+            from urllib.parse import urlparse
+            p = urlparse(public_url)
+            if p.scheme in ("http", "https") and p.netloc:
+                host = p.netloc.split(":")[0].lower()
+                if not (host.endswith(".trycloudflare.com") or host in ("localhost", "127.0.0.1")):
+                    custom_origin = f"{p.scheme}://{p.netloc}/*"
+
         buf = io.BytesIO()
         with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
             for file_path in sorted(EXTENSION_DIR.rglob("*")):
                 if file_path.is_file() and not file_path.name.startswith("."):
                     arcname = file_path.relative_to(EXTENSION_DIR)
-                    zf.write(file_path, arcname=str(arcname))
+                    if arcname.name == "manifest.json" and custom_origin:
+                        manifest_data = json.loads(file_path.read_text(encoding="utf-8"))
+                        hp = manifest_data.setdefault("host_permissions", [])
+                        if custom_origin not in hp:
+                            hp.append(custom_origin)
+                        cs = manifest_data.get("content_scripts", [])
+                        if cs and "matches" in cs[0] and custom_origin not in cs[0]["matches"]:
+                            cs[0]["matches"].append(custom_origin)
+                        zf.writestr("manifest.json", json.dumps(manifest_data, indent=2))
+                    else:
+                        zf.write(file_path, arcname=str(arcname))
         buf.seek(0)
         return Response(
             content=buf.getvalue(),
@@ -570,13 +592,19 @@ def create_app(rt: Runtime, auth: Callable[..., Principal] | None = None, *,
         await rt.repo.save_settings(user_id, await rt.repo.get_settings(user_id))
         await rt.repo.audit(user_id, "tokens_captured", {"kinds": [target_kind], "method": "pair"})
         connected = None
+        balance = None
+        error_msg = None
         try:
-            await rt.manager.connect_new_sessions(user_id, [target_kind])
-            connected = True
+            results = await rt.manager.connect_new_sessions(user_id, [target_kind])
+            target_info = results.get(target_kind) or {}
+            balance = target_info.get("balance")
+            error_msg = target_info.get("error")
+            connected = error_msg is None and balance is not None
         except Exception as exc:
             log.warning("paired session connection check failed: %s", type(exc).__name__)
             connected = False
-        return {"ok": True, "stored": target_kind, "connected": connected}
+            error_msg = type(exc).__name__
+        return {"ok": True, "stored": target_kind, "connected": connected, "balance": balance, "error": error_msg}
 
     @app.post("/auth/manual-session")
     async def manual_session(body: ManualSession, p: Principal = Depends(full)):

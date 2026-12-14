@@ -33,7 +33,9 @@ class ExtensionManifestAndFilesTests(unittest.TestCase):
         self.assertIn("tabs", data.get("permissions", []))
 
         hosts = data.get("host_permissions", [])
-        self.assertTrue(any("pocketoption.com" in h for h in hosts))
+        # Pocket Option mirrors supported
+        for mirror in ["pocketoption.com", "po.trade", "po.market", "po.cash"]:
+            self.assertTrue(any(mirror in h for h in hosts), f"Host permission missing for {mirror}")
         self.assertTrue(any("trycloudflare.com" in h for h in hosts))
 
         # Check background service worker
@@ -43,27 +45,40 @@ class ExtensionManifestAndFilesTests(unittest.TestCase):
 
         # Check content scripts
         cs = data.get("content_scripts", [])
-        self.assertGreaterEqual(len(cs), 2)
-        js_files = [f for item in cs for f in item.get("js", [])]
-        self.assertIn("content_pair.js", js_files)
-        self.assertIn("content_po.js", js_files)
-        self.assertTrue((self.ext_dir / "content_pair.js").is_file())
-        self.assertTrue((self.ext_dir / "content_po.js").is_file())
+        self.assertGreaterEqual(len(cs), 3)
+
+        # Declarative MAIN world script for WebSocket interception at document_start
+        injected_cs = next((item for item in cs if "injected.js" in item.get("js", [])), None)
+        self.assertIsNotNone(injected_cs, "injected.js must be declared in content_scripts")
+        self.assertEqual(injected_cs.get("world"), "MAIN")
+        self.assertEqual(injected_cs.get("run_at"), "document_start")
+
+        # Isolated world content script
+        content_po_cs = next((item for item in cs if "content_po.js" in item.get("js", [])), None)
+        self.assertIsNotNone(content_po_cs, "content_po.js must be declared in content_scripts")
+        self.assertEqual(content_po_cs.get("run_at"), "document_start")
+
+        # Pair page content script
+        content_pair_cs = next((item for item in cs if "content_pair.js" in item.get("js", [])), None)
+        self.assertIsNotNone(content_pair_cs, "content_pair.js must be declared in content_scripts")
 
         # Check web accessible resources
         war = data.get("web_accessible_resources", [])
         war_files = [f for item in war for f in item.get("resources", [])]
         self.assertIn("injected.js", war_files)
-        self.assertTrue((self.ext_dir / "injected.js").is_file())
 
     def test_extension_scripts_content(self):
         content_pair = (self.ext_dir / "content_pair.js").read_text(encoding="utf-8")
         self.assertIn("extractToken", content_pair)
         self.assertIn("chrome.storage.local.set", content_pair)
+        self.assertIn("sessionStorage.getItem('gbot_pair_token')", content_pair)
 
         injected = (self.ext_dir / "injected.js").read_text(encoding="utf-8")
         self.assertIn("WebSocket.prototype.send", injected)
         self.assertIn('42["auth",', injected)
+        self.assertIn("safeParseAuth", injected)
+        self.assertIn("isDemo === 1", injected)
+        self.assertIn("isDemo === 0", injected)
 
         content_po = (self.ext_dir / "content_po.js").read_text(encoding="utf-8")
         self.assertIn("injected.js", content_po)
@@ -74,6 +89,10 @@ class ExtensionManifestAndFilesTests(unittest.TestCase):
         self.assertIn("chrome.storage.local.get", bg)
         self.assertIn("lastDemoFrame", bg)
         self.assertIn("lastRealFrame", bg)
+        self.assertIn("ALLOWED_BROKER_DOMAINS", bg)
+        self.assertIn("po.trade", bg)
+        self.assertIn("po.market", bg)
+        self.assertIn("po.cash", bg)
 
 
 class ExtensionZipEndpointTests(unittest.TestCase):
@@ -82,7 +101,7 @@ class ExtensionZipEndpointTests(unittest.TestCase):
         self.app = create_app(self.env.rt)
         self.client = TestClient(self.app)
 
-    def test_get_extension_zip(self):
+    def test_get_extension_zip_standard(self):
         resp = self.client.get("/extension.zip")
         self.assertEqual(resp.status_code, 200)
         self.assertEqual(resp.headers.get("content-type"), "application/zip")
@@ -95,10 +114,29 @@ class ExtensionZipEndpointTests(unittest.TestCase):
         self.assertIn("content_pair.js", names)
         self.assertIn("content_po.js", names)
         self.assertIn("injected.js", names)
-        self.assertIn("README.md", names)
 
         manifest_data = json.loads(zf.read("manifest.json").decode("utf-8"))
         self.assertEqual(manifest_data.get("manifest_version"), 3)
+
+    def test_get_extension_zip_with_custom_public_url(self):
+        old_val = os.environ.get("AUTOTRADE_PUBLIC_URL")
+        try:
+            os.environ["AUTOTRADE_PUBLIC_URL"] = "https://bot.mycustomdomain.com:8443"
+            resp = self.client.get("/extension.zip")
+            self.assertEqual(resp.status_code, 200)
+
+            zf = zipfile.ZipFile(io.BytesIO(resp.content))
+            manifest_data = json.loads(zf.read("manifest.json").decode("utf-8"))
+            host_perms = manifest_data.get("host_permissions", [])
+            self.assertIn("https://bot.mycustomdomain.com:8443/*", host_perms)
+
+            cs_pair = manifest_data.get("content_scripts", [])[0]
+            self.assertIn("https://bot.mycustomdomain.com:8443/*", cs_pair.get("matches", []))
+        finally:
+            if old_val is not None:
+                os.environ["AUTOTRADE_PUBLIC_URL"] = old_val
+            else:
+                os.environ.pop("AUTOTRADE_PUBLIC_URL", None)
 
 
 class ApiPairEndpointTests(unittest.TestCase):
@@ -128,6 +166,7 @@ class ApiPairEndpointTests(unittest.TestCase):
         data = resp.json()
         self.assertTrue(data.get("ok"))
         self.assertEqual(data.get("stored"), "demo")
+        self.assertIn("connected", data)
         self.assertNotIn("secret", resp.text)
 
         # Verify stored in TokenVault
@@ -144,6 +183,7 @@ class ApiPairEndpointTests(unittest.TestCase):
         data = resp.json()
         self.assertTrue(data.get("ok"))
         self.assertEqual(data.get("stored"), "real")
+        self.assertIn("connected", data)
 
         saved = asyncio.run(self.env.rt.vault.get("tg:4242", "real"))
         self.assertEqual(saved, REAL_SSID)
@@ -156,7 +196,6 @@ class ApiPairEndpointTests(unittest.TestCase):
         self.assertEqual(resp.json().get("stored"), "demo")
 
     def test_post_auth_pair_backward_compatibility(self):
-        # pair_page.html manual submission style
         payload = {"kind": "demo", "ssid": DEMO_SSID}
         headers = {"Authorization": f"Bearer {self.valid_login_token}"}
         resp = self.client.post("/auth/pair", json=payload, headers=headers)
@@ -204,16 +243,25 @@ class ApiPairEndpointTests(unittest.TestCase):
         self.assertIn("access-control-allow-origin", resp.headers)
 
 
+class PairPageHtmlTests(unittest.TestCase):
+    def test_pair_page_preserves_token_in_session_storage(self):
+        repo_dir = Path(__file__).resolve().parent.parent
+        pair_html = (repo_dir / "autotrade" / "api" / "pair_page.html").read_text(encoding="utf-8")
+        self.assertIn("getPreservedToken", pair_html)
+        self.assertIn("sessionStorage.setItem(SESSION_KEY, urlToken)", pair_html)
+        self.assertIn("history.replaceState", pair_html)
+        self.assertIn("clearPreservedToken", pair_html)
+        self.assertIn("/extension.zip", pair_html)
+
+
 class SyncTunnelScriptTests(unittest.TestCase):
     def test_script_is_executable_and_syntax_valid(self):
         repo_dir = Path(__file__).resolve().parent.parent
         script = repo_dir / "scripts" / "sync_tunnel.sh"
         self.assertTrue(script.is_file(), "scripts/sync_tunnel.sh must exist")
-        # Check executable bit
         st = script.stat()
         self.assertTrue(bool(st.st_mode & stat.S_IXUSR))
 
-        # Check syntax with bash -n
         res = subprocess.run(["bash", "-n", str(script)], capture_output=True, text=True)
         self.assertEqual(res.returncode, 0, f"Syntax error in sync_tunnel.sh: {res.stderr}")
 

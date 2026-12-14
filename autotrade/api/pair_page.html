@@ -53,12 +53,48 @@ button:hover{background:#269e6b}
 <p id="msg"></p>
 
 <script nonce="{{NONCE}}">
-const token = new URLSearchParams(location.hash.slice(1)).get("t") || new URLSearchParams(location.search).get("t");
-history.replaceState(null, "", location.pathname);
+const SESSION_KEY = "gbot_pair_token";
+const TIMESTAMP_KEY = "gbot_pair_saved_at";
+const MAX_AGE_MS = 15 * 60 * 1000; // 15 minutes TTL
+
+function getPreservedToken() {
+  const hashParam = new URLSearchParams(location.hash.slice(1)).get("t");
+  const queryParam = new URLSearchParams(location.search).get("t");
+  const urlToken = hashParam || queryParam;
+  
+  if (urlToken) {
+    try {
+      sessionStorage.setItem(SESSION_KEY, urlToken);
+      sessionStorage.setItem(TIMESTAMP_KEY, Date.now().toString());
+    } catch (e) {}
+    history.replaceState(null, "", location.pathname);
+    return urlToken;
+  }
+  
+  try {
+    const saved = sessionStorage.getItem(SESSION_KEY);
+    const savedAt = parseInt(sessionStorage.getItem(TIMESTAMP_KEY) || "0", 10);
+    if (saved && (Date.now() - savedAt < MAX_AGE_MS)) {
+      return saved;
+    }
+    sessionStorage.removeItem(SESSION_KEY);
+    sessionStorage.removeItem(TIMESTAMP_KEY);
+  } catch (e) {}
+  return null;
+}
+
+function clearPreservedToken() {
+  try {
+    sessionStorage.removeItem(SESSION_KEY);
+    sessionStorage.removeItem(TIMESTAMP_KEY);
+  } catch (e) {}
+}
+
+const token = getPreservedToken();
 const msg = (t, c) => { const m = document.getElementById("msg"); m.textContent = t; m.className = c || ""; };
 
 if (!token) {
-  msg("This pairing link is missing its code. Tap Pair in Browser in Telegram again.", "bad");
+  msg("This pairing link is missing or expired. Tap Pair in Browser in Telegram again.", "bad");
   document.getElementById("go").disabled = true;
 } else {
   window.postMessage({ type: "GBOT_PAIR_TOKEN", token: token, origin: location.origin }, "*");
@@ -67,8 +103,15 @@ if (!token) {
 if (window.__GBOT_EXTENSION_ACTIVE__) {
   const b = document.getElementById("ext-status");
   b.className = "ext-banner good";
-  b.textContent = "⚡ G-Bot Extension Active: Linking account...";
+  b.textContent = "⚡ G-Bot Extension Active: Ready for auto-pairing!";
 }
+
+window.addEventListener("message", (event) => {
+  if (event.source !== window || !event.data) return;
+  if (event.data.type === "GBOT_EXT_READY" && token) {
+    window.postMessage({ type: "GBOT_PAIR_TOKEN", token: token, origin: location.origin }, "*");
+  }
+});
 
 document.getElementById("go").onclick = async () => {
   const el = document.getElementById("ssid");
@@ -89,6 +132,7 @@ document.getElementById("go").onclick = async () => {
     });
     el.value = "";
     if (r.status === 401) {
+      clearPreservedToken();
       msg("Pairing link expired. Get a new one in Telegram.", "bad");
       return;
     }
@@ -97,7 +141,14 @@ document.getElementById("go").onclick = async () => {
       msg((d.detail && d.detail.message) || "Pairing failed. Check the session line.", "bad");
       return;
     }
-    msg("✅ Account Paired Successfully! You can now return to Telegram.", "good");
+    clearPreservedToken();
+    const kind = (d.stored || "Account").toUpperCase();
+    if (d.connected) {
+      const bal = d.balance != null ? ` ($${d.balance})` : "";
+      msg(`✅ ${kind} Account Paired & Verified${bal}! You can now return to Telegram.`, "good");
+    } else {
+      msg(`✅ ${kind} Account Paired! Verified in bot. You can now return to Telegram.`, "good");
+    }
   } catch (e) {
     msg("Could not reach G-Bot. Try again.", "bad");
   }
