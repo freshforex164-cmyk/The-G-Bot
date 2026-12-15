@@ -1288,6 +1288,7 @@ class SubscriberFanoutNotifier:
         self._autotrade_tasks: set[asyncio.Task] = set()
         # signal id -> hand-off task (result: the chats that got the signal as a trade instead of a card)
         self._dispatches: "OrderedDict[str, asyncio.Task]" = OrderedDict()
+        self._sent_candle_cards: "OrderedDict[tuple[int | str, str, int], float]" = OrderedDict()
         self.autotrade_accepted = 0
         self.autotrade_handoffs = 0
         self.interval = 1.0 / max_messages_per_second
@@ -1434,6 +1435,13 @@ class SubscriberFanoutNotifier:
         sent = 0
         text = format_signal_message(signal)
         for chat_id in [c for c in chat_ids if c not in auto_ids]:
+            if getattr(signal, "candle_time", None) is not None:
+                card_key = (chat_id, signal.pair, signal.candle_time)
+                if card_key in self._sent_candle_cards:
+                    continue
+                self._sent_candle_cards[card_key] = time.monotonic()
+                while len(self._sent_candle_cards) > 2000:
+                    self._sent_candle_cards.popitem(last=False)
             if self._is_stale(signal):
                 logger.info("Signal expired during subscriber fan-out.")
                 break

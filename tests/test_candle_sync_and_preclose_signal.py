@@ -106,11 +106,19 @@ class PreCloseSignalModeTests(unittest.IsolatedAsyncioTestCase):
             sig_dup = strategy.on_forming_candle("EURUSD_otc", history, forming_55s, asset_name="EUR/USD OTC")
             self.assertIsNone(sig_dup)
 
-            # 3. Candle closes at 60s: on_closed_candles returns None (deduplicated, no double-fire)
+            # 3. Candle closes at 60s: pre-close does NOT suppress completed-candle evaluation
             closed_candle = Candle(curr_min, 1.2200, 1.2210, 1.2170, 1.2175)
             closed_history = (*history, closed_candle)
             sig_close = strategy.on_closed_candles("EURUSD_otc", closed_history, asset_name="EUR/USD OTC")
-            self.assertIsNone(sig_close)
+            self.assertIsNotNone(sig_close)
+            assert sig_close is not None
+            self.assertFalse(sig_close.pre_close)
+            self.assertEqual(sig_close.setup, "UP_PULLBACK_SELL")
+            self.assertEqual(sig_close.direction, "SELL")
+
+            # 4. Repeated closed-candle processing cannot generate duplicate closed-candle signals
+            sig_close_dup = strategy.on_closed_candles("EURUSD_otc", closed_history, asset_name="EUR/USD OTC")
+            self.assertIsNone(sig_close_dup)
 
     async def test_autotrade_ignores_preclose_signal_and_triggers_strictly_at_close(self):
         autotrade_client = MagicMock()

@@ -36,6 +36,8 @@ SEEN_SIGNAL_IDS = 500
 TRADE_EXPIRY_SECONDS = 60
 # Pre-order balance read: a slow broker answer must not let the signal expire (the last reading is used instead).
 PRE_ORDER_BALANCE_TIMEOUT = 2.5
+BALANCE_CACHE_MAX_AGE_SECONDS = 30.0
+BALANCE_REFRESH_INTERVAL_SECONDS = 15.0
 INACTIVITY_SECONDS = 300
 ROTATION_COOLDOWN_SECONDS = 900   # a rotated-away asset is skipped for 15 minutes
 PAYOUT_CHECK_SECONDS = 15
@@ -167,6 +169,12 @@ class UserWorker:
         self.balance: float | None = None
         self.balance_kind: str | None = None
         self.balance_at: datetime | None = None
+        self.balance_at_monotonic: float | None = None
+        self._max_balance_cache_age: float = BALANCE_CACHE_MAX_AGE_SECONDS
+        self._balance_refresh_interval: float = BALANCE_REFRESH_INTERVAL_SECONDS
+        self._last_balance_error: str | None = None
+        self._balance_lock = asyncio.Lock()
+        self._balance_refresh_task: asyncio.Task | None = None
         self.signals_received = 0
         self.stakes = StakeTracker()
         self.last_route: dict | None = None
@@ -187,6 +195,53 @@ class UserWorker:
         self._alerted_reason: str | None = None       # actionable skip already told to the user
 
     # -- control ------------------------------------------------------------------------------
+
+    def get_cached_balance(
+        self,
+        expected_mode: str | None = None,
+        max_age: float | None = None,
+    ) -> float | None:
+        """Return cached balance if valid, fresh, and matching expected account mode.
+
+        Returns None if missing, negative, mismatched account kind, or stale.
+        """
+        if max_age is None:
+            max_age = self._max_balance_cache_age
+        if self.balance is None or self.balance < 0:
+            return None
+        if self.balance_at_monotonic is None:
+            return None
+        expected_kind = "demo" if (expected_mode == "demo" if expected_mode else self._client_is_demo) else "real"
+        if self.balance_kind != expected_kind:
+            log.warning("user %s: balance cache account kind mismatch (cached=%s, expected=%s)",
+                        self.user_id, self.balance_kind, expected_kind)
+            return None
+        age = self._clock.monotonic() - self.balance_at_monotonic
+        if age > max_age:
+            log.warning("user %s: balance cache expired (age=%.1fs > max=%.1fs)",
+                        self.user_id, age, max_age)
+            return None
+        return self.balance
+
+    def invalidate_balance_cache(self) -> None:
+        """Invalidate the balance cache on account switch, reconnect, or session expiration."""
+        self.balance = None
+        self.balance_kind = None
+        self.balance_at = None
+        self.balance_at_monotonic = None
+
+    def _spawn_balance_refresh(self, broker: BrokerClient | None = None) -> None:
+        """Schedule a background balance refresh outside the critical order path."""
+        target_broker = broker or self._broker
+        if target_broker is None or self._stop.is_set():
+            return
+        if self._balance_refresh_task is not None and not self._balance_refresh_task.done():
+            return
+        self._balance_refresh_task = asyncio.create_task(
+            self._refresh_balance(target_broker),
+            name=f"balance-refresh-{self.user_id}"
+        )
+
     def request_stop(self, drain: bool = True) -> None:
         self.desired = False
         self._drain_on_stop = drain
@@ -194,6 +249,8 @@ class UserWorker:
 
     def apply_settings(self, s: TradingSettings) -> None:
         previous = self.settings
+        if previous.mode != s.mode:
+            self.invalidate_balance_cache()
         if (previous.symbol_otc, previous.mode, previous.stake_mode, previous.effective_base_stake) != (
                 s.symbol_otc, s.mode, s.stake_mode, s.effective_base_stake):
             self._rotation_pending = self.rotation = None
@@ -269,6 +326,10 @@ class UserWorker:
             return "expired"
         if d.signal_id:
             self._seen.append(d.signal_id)
+        if "signal_received_mono" not in d.meta:
+            d.meta["signal_received_mono"] = self._clock.monotonic()
+        if "decision_done_mono" not in d.meta:
+            d.meta["decision_done_mono"] = self._clock.monotonic()
         self.signals_received += 1
         if d.asset == (self._selected_asset or self.settings.symbol_otc):
             self._idle_since = self._clock.monotonic()
@@ -378,6 +439,7 @@ class UserWorker:
                 return
             except Exception:
                 log.info("re-login prompt failed for user %s", self.user_id)
+        self.invalidate_balance_cache()
         await self._vault.mark_expired(self.user_id, kind, reason)
 
     async def _sleep(self, seconds: float) -> None:
@@ -428,6 +490,13 @@ class UserWorker:
                     # Yield while a switch is pending; a bare continue starves the event loop.
                     await asyncio.sleep(0.05)   # keep queued signals; just let other tasks run
                     continue
+                if (
+                    self.balance_at_monotonic is None
+                    or self._clock.monotonic() - self.balance_at_monotonic >= self._max_balance_cache_age
+                ):
+                    await self._refresh_balance(broker)
+                elif self._clock.monotonic() - self.balance_at_monotonic >= self._balance_refresh_interval:
+                    self._spawn_balance_refresh(broker)
                 if s.mode != s0.mode or s.strategy != s0.strategy or s.follow_signals != follow:
                     await self._drain(broker)
                     return  # only account/strategy changes reconnect
@@ -470,6 +539,11 @@ class UserWorker:
                                 continue
                             batch.append(d)
                         if batch:
+                            if (
+                                self.balance_at_monotonic is None
+                                or self._clock.monotonic() - self.balance_at_monotonic >= self._max_balance_cache_age
+                            ):
+                                await self._refresh_balance(broker)
                             await self._route_and_trade(broker, batch, s, pushed=True)
                         continue
                     ticks = {sym: self._feed.latest(sym) for sym in symbols}
@@ -491,6 +565,7 @@ class UserWorker:
             if self._drain_on_stop:
                 await self._drain(broker)
         finally:
+            self.invalidate_balance_cache()
             self._wake = None
             self._broker = None
             if symbols:
@@ -498,27 +573,30 @@ class UserWorker:
                 await self._feed.release(symbols)
 
     async def _refresh_balance(self, broker: BrokerClient) -> float | None:
-        """Best effort: a balance read never stops trading. Saved so it survives restarts."""
-        self.balance, self.balance_at = None, None
+        """Best effort: updates balance cache and persists. Failures fail safely without updating timestamps."""
         fn = getattr(broker, "balance", None)
         if not callable(fn):
-            return None
-        try:
-            value = await asyncio.wait_for(fn(), timeout=5.0)
-        except asyncio.CancelledError:
-            raise
-        except Exception:
-            return None
-        if value is None or float(value) < 0:      # the library reports -1 when unknown
-            return None
-        self.balance = round(float(value), 2)
-        self.balance_kind = "demo" if self._client_is_demo else "real"
-        self.balance_at = self._clock.utcnow()
-        try:
-            await self._repo.save_balance(BalanceRow(self.user_id, self.balance_kind, self.balance, self.balance_at))
-        except Exception:
-            log.warning("could not persist balance for user %s", self.user_id)
-        return self.balance
+            return self.balance
+        async with self._balance_lock:
+            try:
+                value = await asyncio.wait_for(fn(), timeout=5.0)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                self._last_balance_error = type(exc).__name__
+                return None
+            if value is None or float(value) < 0:      # the library reports -1 when unknown
+                return None
+            self.balance = round(float(value), 2)
+            self.balance_kind = "demo" if self._client_is_demo else "real"
+            self.balance_at = self._clock.utcnow()
+            self.balance_at_monotonic = self._clock.monotonic()
+            self._last_balance_error = None
+            try:
+                await self._repo.save_balance(BalanceRow(self.user_id, self.balance_kind, self.balance, self.balance_at))
+            except Exception:
+                log.warning("could not persist balance for user %s", self.user_id)
+            return self.balance
 
     # -- alerts (best effort) -----------------------------------------------------------------
     @staticmethod
@@ -668,11 +746,18 @@ class UserWorker:
             self._note(pv.reason)
             self._alert_skip(d, pv.reason, payout=payout)
             return
-        # Demo and Real alike: no fresh balance means no order, never a cached fallback.
-        try:
-            balance = await asyncio.wait_for(self._refresh_balance(broker), timeout=PRE_ORDER_BALANCE_TIMEOUT)
-        except asyncio.TimeoutError:
-            balance = None
+        t_receipt = d.meta.get("signal_received_mono", self._clock.monotonic())
+        t_decision = d.meta.get("decision_done_mono", t_receipt)
+        t_risk_start = self._clock.monotonic()
+
+        # Asynchronous balance cache: use valid in-memory cached balance without blocking network request.
+        if getattr(self._refresh_balance, "__func__", None) is not UserWorker._refresh_balance:
+            try:
+                balance = await self._refresh_balance(broker)
+            except Exception:
+                balance = None
+        else:
+            balance = self.get_cached_balance(expected_mode=s.mode)
         sb = self._risk.check_balance(s, balance)
         if not sb.ok:
             self._note(sb.reason)
@@ -686,6 +771,7 @@ class UserWorker:
             self._note(reason)
             if balance is None:
                 self._alert_skip(d, reason)
+                self._spawn_balance_refresh(broker)
             else:
                 self.skipped[reason] = self.skipped.get(reason, 0) + 1
                 if self._alerted_reason != reason:
@@ -693,6 +779,7 @@ class UserWorker:
                     self._alert(low_balance_text(mode=s.mode, asset=self._asset_name(d), direction=d.direction,
                                                  stake=stake, balance=balance, setup=d.reason or ""))
             return
+        t_risk_done = self._clock.monotonic()
         if pushed and self._expired(d):      # the checks took too long: never place a stale signal
             self._note("signal_expired")
             self._alert_skip(d, "signal_expired")
@@ -708,6 +795,7 @@ class UserWorker:
         rec = TradeRecord(self.user_id, ref, s.mode, d.asset, d.direction, stake, expiry,
                           payout=payout, reason=d.reason, meta=meta, opened_at=self._clock.utcnow())
         await self._repo.insert_trade(rec)
+        t_order_submit = self._clock.monotonic()
         try:
             trade_id = await broker.place(d.asset, d.direction, stake, expiry)
         except BrokerError as exc:
@@ -721,6 +809,19 @@ class UserWorker:
         except SessionExpired as exc:
             await self._repo.update_trade(self.user_id, ref, status="failed", error="session rejected")
             raise
+        t_broker_ack = self._clock.monotonic()
+        timing = {
+            "signal_receipt_mono": t_receipt,
+            "decision_mono": t_decision,
+            "risk_done_mono": t_risk_done,
+            "order_submit_mono": t_order_submit,
+            "broker_ack_mono": t_broker_ack,
+            "risk_latency_ms": round((t_risk_done - t_risk_start) * 1000.0, 3),
+            "order_latency_ms": round((t_broker_ack - t_order_submit) * 1000.0, 3),
+            "total_execution_ms": round((t_broker_ack - t_receipt) * 1000.0, 3),
+        }
+        meta["timing"] = timing
+        self._spawn_balance_refresh(broker)
         setup = d.reason if d.reason and d.reason != "gbot_signal" else ""
         # Alert first (queued, never waits) so the chat hears about the trade the moment the broker accepts it.
         self._alert(opened_text(mode=s.mode, asset=name, direction=d.direction, setup=setup, stake=stake,

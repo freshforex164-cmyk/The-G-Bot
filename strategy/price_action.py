@@ -246,6 +246,8 @@ class PriceActionStrategy:
             return None
         if self._last_closed_time is not None and forming.time <= self._last_closed_time:
             return None
+        if hasattr(self, "_forming_signaled_times") and forming.time in self._forming_signaled_times:
+            return None
         snapshot = self._snapshot()
         try:
             signal = self._process_candle(
@@ -256,14 +258,17 @@ class PriceActionStrategy:
                 emit=True,
             )
             if signal is None:
-                self._restore(snapshot)
                 return None
             signal.pre_close = True
             signal.candle_time = forming.time
+            if not hasattr(self, "_forming_signaled_times"):
+                self._forming_signaled_times = set()
+            self._forming_signaled_times.add(forming.time)
+            if len(self._forming_signaled_times) > 100:
+                self._forming_signaled_times = set(sorted(self._forming_signaled_times)[-50:])
             return signal
-        except Exception:
+        finally:
             self._restore(snapshot)
-            raise
 
     def on_closed_candles(
         self,
@@ -300,6 +305,7 @@ class PriceActionStrategy:
                 emit=True,
             )
             if signal is not None:
+                signal.candle_time = history[index].time
                 latest_signal = signal
         return latest_signal
 

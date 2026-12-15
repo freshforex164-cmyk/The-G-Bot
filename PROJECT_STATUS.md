@@ -1,3 +1,13 @@
+
+## 2026-12-15 Execution Pipeline & Deduplication Hardening (Reference Checkpoint 239d0c6)
+- Pre-close forming candle evaluation deduplication separated from completed candle deduplication state.
+- Pre-close signals no longer suppress completed-candle signal emission or Auto-Trade execution.
+- Added in-memory asynchronous balance cache (`get_cached_balance`) eliminating synchronous broker balance calls from the critical order path.
+- Configurable balance cache max age (30s) and background refresh loop (15s); stale or missing balances fail safely without placing orders.
+- Account switches, reconnects, and session expirations invalidate the balance cache immediately.
+- Monotonic timing instrumentation added for signal receipt, risk validation, order placement, and broker acknowledgement.
+- Automated tests: 584 passed across root and autotrade suites, 5 skipped (Postgres & live broker), 0 failed.
+
 # GBot — stability checkpoint 1 (2026-11-26)
 ## 2026-11-28 Stage 1 — bounded recovery execution
 - Fixed stakes remain constant; Martingale uses base, x2, x4 only, then resets after either final outcome.

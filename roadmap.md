@@ -34,3 +34,13 @@ Strategy/filter changes are outside this UI-only request.
 - [ ] Pairing acceptance: clear extension tokens on success/expiry, remove false verified copy, and verify MAIN/isolated communication in installed browsers.
 - [ ] Add behavioral security, token-reload and genuine connection-status regression tests; existing tests do not prove these acceptance criteria.
 - [ ] Live Kiwi Browser, Oracle VPS, and Pocket Option broker verification: NOT RUN.
+
+
+## Pipeline latency & deduplication corrections (Reference Checkpoint 239d0c6)
+- [x] Separate pre-close and completed-candle deduplication states in scanner_core.py and PriceActionStrategy.
+- [x] Ensure pre-close signals do not suppress completed-candle evaluation or Auto-Trade execution.
+- [x] In-memory asynchronous balance cache in UserWorker with configurable max age (30s) and background refresh.
+- [x] Remove synchronous balance reads and DB writes from the critical order-placement path.
+- [x] Monotonic execution timing instrumentation (receipt, decision, risk, order submission, broker ack).
+- [x] Automated suites: root 284 passed; autotrade 300 passed, 4 postgres skipped; new test suite test_balance_cache_and_dedup.py 9 passed.
+- [ ] Live Oracle VPS, Telegram, and broker verification: NOT RUN.

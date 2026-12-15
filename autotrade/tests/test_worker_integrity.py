@@ -55,13 +55,22 @@ class IntegrityTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(data["at"])
         self.assertFalse(data["fresh"])
 
-    async def test_failed_preorder_balance_skips_instead_of_using_worker_cache(self):
+    async def test_missing_or_stale_balance_skips_instead_of_trading(self):
         w = await self.worker()
         self.assertEqual(w.balance, 10000)
-        self.e.world("u").balance_exc = ConnectionError("offline broker")
+        # Missing balance prevents execution
+        w.invalidate_balance_cache()
         await w._try_trade(w._broker, Decision("EURUSD_otc", "CALL", 60, "test"), w.settings, (), pushed=True)
         self.assertEqual(len(self.e.world("u").placed), 0)
-        self.assertIsNone(w.balance)
+        self.assertEqual(w.last_reject, "balance_unavailable")
+
+        # Stale balance (> 30s) prevents execution
+        w.balance = 10000.0
+        w.balance_kind = "demo"
+        w.balance_at_monotonic = w._clock.monotonic() - 35.0
+        await w._try_trade(w._broker, Decision("EURUSD_otc", "CALL", 60, "test2"), w.settings, (), pushed=True)
+        self.assertEqual(len(self.e.world("u").placed), 0)
+        self.assertEqual(w.last_reject, "balance_unavailable")
 
     async def test_stats_read_current_account_rows_not_other_users_or_modes(self):
         now = self.e.clock.utcnow()

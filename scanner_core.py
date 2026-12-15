@@ -38,6 +38,7 @@ class PairScanState:
     latest_price: float | None = None
     latest_tick_at: datetime | None = None
     signaled_candle_times: set[int] = field(default_factory=set)
+    signaled_preclose_candle_times: set[int] = field(default_factory=set)
 
 
 class SignalScanner:
@@ -511,7 +512,7 @@ class SignalScanner:
                 tick_epoch = _normalize_broker_timestamp(tick.get("timestamp", tick.get("time")))
                 elapsed = tick_epoch - forming.time
                 tf = state.candles.period_seconds
-                if tf - 5 <= elapsed < tf and forming.time not in state.signaled_candle_times:
+                if tf - 5 <= elapsed < tf and forming.time not in state.signaled_preclose_candle_times:
                     pre_signal = state.strategy.on_forming_candle(
                         symbol,
                         tuple(state.candles.closed),
@@ -522,9 +523,9 @@ class SignalScanner:
                     if pre_signal is not None:
                         pre_signal.pre_close = True
                         pre_signal.candle_time = forming.time
-                        state.signaled_candle_times.add(forming.time)
-                        if len(state.signaled_candle_times) > 100:
-                            state.signaled_candle_times = set(sorted(state.signaled_candle_times)[-50:])
+                        state.signaled_preclose_candle_times.add(forming.time)
+                        if len(state.signaled_preclose_candle_times) > 100:
+                            state.signaled_preclose_candle_times = set(sorted(state.signaled_preclose_candle_times)[-50:])
                         self._spawn(
                             self._publish_with_live_payout(pre_signal), f"signal-{symbol}"
                         )
