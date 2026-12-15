@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from uuid import uuid4
 
@@ -22,6 +22,7 @@ class Signal:
     status: str = "ACTIVE"
     pre_close: bool = False
     candle_time: int | None = None
+    context: dict = field(default_factory=dict)
 
     @property
     def entry_price(self) -> float:

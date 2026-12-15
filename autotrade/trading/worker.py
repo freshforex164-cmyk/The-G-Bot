@@ -28,6 +28,9 @@ from .risk import RiskManager, RiskState
 from .router import display_asset_name, route
 from .rotation import scan_and_select_best_asset, select_open_asset
 from .strategy import STRATEGIES, MultiAssetStrategy, Strategy
+from .mrvc import MRVCDecision, validate_recovery_thesis
+from .reselection import evaluate_assets, ready_history, SWITCH_COOLDOWN_SECONDS
+from data.candles import Candle, CandleBuilder
 
 log = logging.getLogger("autotrade.worker")
 
@@ -155,6 +158,16 @@ class UserWorker:
         self._adopt = adopt          # first session reuses the pooled connection from the start-up check
         self._execution_lock = asyncio.Lock()
         self._martingale_active = False
+        self._sequence: dict | None = None
+        self._recovery_pending: tuple[Decision, dict] | None = None
+        self._recovery_retry_at = 0.0
+        self._last_reselection_switch = float("-inf")
+        self._selection_idle = False
+        self._selection_after = None
+        self._warm_history: dict = {}
+        self._intelligence_task: asyncio.Task | None = None
+        self._intelligence_lock = asyncio.Lock()
+        self.last_intelligence: dict = {}
         self._broker: BrokerClient | None = None
         self.settings = TradingSettings()
         self.status = WorkerStatus.STARTING
@@ -247,7 +260,21 @@ class UserWorker:
             name=f"balance-refresh-{self.user_id}"
         )
 
+    @property
+    def sequence_protected(self) -> bool:
+        return self._sequence is not None or self._martingale_active or self.stakes.step > 0
+
+    def assert_configuration_change(self, s: TradingSettings) -> None:
+        if self.sequence_protected and s != self.settings:
+            raise SettingsError("An unresolved Martingale sequence owns its settings; stop it or wait for completion before changing settings.")
+        if self._execution_lock.locked() and s != self.settings:
+            raise SettingsError("An execution or asset decision is in progress; retry the setting change shortly.")
+        if self.experiment and s.mode != DEMO:
+            raise SettingsError("Stop the Demo experiment before changing account mode.")
+
     def set_experiment(self, exp: ExperimentConfig | None) -> None:
+        if self.sequence_protected and exp != self.experiment:
+            raise SettingsError("An unresolved Martingale sequence owns its experiment; stop trading before changing experiments.")
         if exp is not None:
             if self.settings.mode != DEMO or (self._client_is_demo is False):
                 raise SettingsError("Experimental trading requires a verified Demo account.")
@@ -269,6 +296,7 @@ class UserWorker:
         self._stop.set()
 
     def apply_settings(self, s: TradingSettings) -> None:
+        self.assert_configuration_change(s)
         previous = self.settings
         if previous.mode != s.mode:
             self.invalidate_balance_cache()
@@ -283,6 +311,9 @@ class UserWorker:
             self._low_payout_count = 0
             self._low_payout_since = None
         self.settings = s
+        if previous.symbol_otc != s.symbol_otc:
+            self._selection_idle = False
+            self._selection_after = self._clock.utcnow()
         if self._wake is not None:
             self._wake.set()
 
@@ -320,7 +351,9 @@ class UserWorker:
                 "balance": self.balance, "balance_account": self.balance_kind,
                 "balance_at": self.balance_at.isoformat() if self.balance_at else None,
                 "last_route": self.last_route, "stake_step": self.stakes.step,
-                "win_streak": self.stakes.win_streak, "skipped": dict(self.skipped)}
+                "win_streak": self.stakes.win_streak, "skipped": dict(self.skipped),
+                "sequence": dict(self._sequence) if self._sequence else None,
+                "intelligence": dict(self.last_intelligence)}
 
     @property
     def follows_signals(self) -> bool:
@@ -438,6 +471,10 @@ class UserWorker:
                         return
                     await self._sleep(self._reconnect_base)
                 finally:
+                    if self._intelligence_task is not None:
+                        self._intelligence_task.cancel()
+                        await asyncio.gather(self._intelligence_task, return_exceptions=True)
+                        self._intelligence_task = None
                     for t in list(self._trackers.values()):
                         t.cancel()
                     await asyncio.gather(*self._trackers.values(), return_exceptions=True)
@@ -498,7 +535,9 @@ class UserWorker:
         try:
             while not self._stop.is_set():
                 s = self.settings
-                if not self._trackers and not self._is_halted() and self.status == WorkerStatus.RUNNING:
+                if self._recovery_pending and not self._trackers and self._clock.monotonic() >= self._recovery_retry_at:
+                    await self._process_recovery(broker)
+                if not self.sequence_protected and not self._trackers and not self._is_halted() and self.status == WorkerStatus.RUNNING:
                     if not self._rotation_pending and self._clock.monotonic() - self._idle_since >= INACTIVITY_SECONDS:
                         old = self._selected_asset or s.symbol_otc
                         self._rotation_pending = (old, display_asset_name(old), 'idle')
@@ -525,6 +564,9 @@ class UserWorker:
                     new_symbols = strategy.required_symbols(s)
                     factory = self._strategies[s.strategy]
                     strategy = MultiAssetStrategy(factory) if s.route_assets else factory()
+                    seed = getattr(strategy, "seed_history", None)
+                    if callable(seed) and s.symbol_otc in self._warm_history:
+                        seed(s.symbol_otc, self._warm_history.pop(s.symbol_otc))
                     await self._feed.acquire(new_symbols)
                     await self._feed.release(symbols)
                     symbols = new_symbols
@@ -721,6 +763,26 @@ class UserWorker:
                 self._note('inactive_asset')
                 return
             recovery = d.meta.get("martingale_recovery") is True
+            if self._selection_idle:
+                self._note("no_ready_eligible_asset")
+                return
+            if not recovery and self._selection_after is not None:
+                context = d.meta.get("original_context") or {}
+                generated = d.valid_until.timestamp() - 15 if d.valid_until else context.get("candle_time", 0) + 60
+                if generated <= self._selection_after.timestamp():
+                    self._note("pre_switch_signal")
+                    return
+            if not recovery and self.sequence_protected:
+                self._note("martingale_in_progress")
+                return
+            if recovery and self._sequence:
+                if d.meta.get("sequence_id") != self._sequence["id"] or d.asset != self._sequence["asset"]:
+                    self._note("sequence_identity_mismatch")
+                    return
+                approved_at = d.meta.get("mrvc_approved_at")
+                if approved_at is None or self._clock.utcnow().timestamp() - approved_at >= 60:
+                    self._note("mrvc_approval_stale")
+                    return
             effective_stake_mode = self.experiment.trading_type if self.experiment else s.stake_mode
             if effective_stake_mode == "martingale" and (self._martingale_active or self._trackers) and not recovery:
                 self._note("martingale_in_progress")
@@ -743,22 +805,33 @@ class UserWorker:
                     return
 
             self._idle_since = self._clock.monotonic()
+            before = len(self._trackers)
             try:
                 await self._execute_trade(broker, d, s, symbols, pushed=pushed, payout=payout)
             except Exception:
                 if self.experiment and self.experiment_state and not recovery:
                     await self.experiment_state.rollback_reservation()
                 raise
+            if self.experiment and self.experiment_state and len(self._trackers) == before:
+                await self.experiment_state.rollback_reservation()
+
+    def _effective_settings(self, s: TradingSettings) -> TradingSettings:
+        if self.experiment is None:
+            return s
+        return replace(s, stake_mode=self.experiment.trading_type,
+                       stake=self.experiment.stake, base_stake=self.experiment.stake)
 
     async def _execute_trade(self, broker: BrokerClient, d: Decision, s: TradingSettings, symbols: tuple[str, ...],
                          *, pushed: bool = False, payout: int | None = None) -> None:
         now = self._clock.monotonic()
         day = utc_day_start(self._clock.utcnow())
         pnl = await self._repo.realized_pnl_since(self.user_id, day, s.mode)
-        self.stakes.sync(s, day)
+        effective = self._effective_settings(s)
+        if not d.meta.get("martingale_recovery"):
+            self.stakes.sync(effective, day)
         if self.experiment:
             if self.experiment.trading_type == "martingale":
-                stake = self.stakes.stake_for(s)
+                stake = self.stakes.stake_for(effective)
             else:
                 stake = float(self.experiment.stake)
         else:
@@ -775,7 +848,7 @@ class UserWorker:
                           halted=self._is_halted(), stake=stake,
                           open_exposure=sum(self._open_stakes.values()) if self._open_stakes else
                           float(s.stake) * self.open_count)
-        verdict = self._risk.check(s, d, state)
+        verdict = self._risk.check(effective, d, state)
         if not verdict.ok:
             self._note(verdict.reason)
             self._alert_skip(d, verdict.reason)
@@ -837,7 +910,7 @@ class UserWorker:
         self._last_trade_at = now          # cooldown starts before the order, so a failure cannot cause rapid retries
         ref = uuid.uuid4().hex
         recovery = d.meta.get("martingale_recovery") is True
-        original_direction = d.direction
+        original_direction = d.meta.get("original_direction", d.direction)
         if recovery:
             executed_direction = d.direction
             exec_mode = "reverse" if (self.experiment and self.experiment.mode == "reverse") else "normal"
@@ -862,6 +935,10 @@ class UserWorker:
             "executed_direction": executed_direction,
             "execution_mode": exec_mode,
         }
+        if effective.stake_mode == "martingale":
+            meta["sequence_id"] = d.meta.get("sequence_id") or uuid.uuid4().hex
+            meta["sequence_status"] = "active"
+            meta["sequence_settings"] = s.to_dict()
         if self.experiment:
             meta["experiment_id"] = self.experiment.id
             meta["config_hash"] = self.experiment.config_hash()
@@ -925,11 +1002,15 @@ class UserWorker:
         self._alert(opened_text(mode=s.mode, asset=name, direction=d.direction, setup=setup, stake=stake,
                                 payout=payout, expiry_seconds=expiry,
                                 step=meta["stake_step"] if s.stake_mode == "martingale" else None), key=ref)
-        self._martingale_active = s.stake_mode == "martingale"
+        self._martingale_active = effective.stake_mode == "martingale"
+        if self._martingale_active:
+            self._sequence = {"id": meta["sequence_id"], "asset": d.asset,
+                              "original_direction": original_direction, "executed_direction": executed_direction,
+                              "status": "active", "step": self.stakes.step}
         self._spawn_tracker(broker, ref, trade_id, stake, payout, expiry + 45,
                             info={"mode": s.mode, "asset": name, "direction": executed_direction, "setup": setup,
-                                  "asset_id": d.asset, "reason": d.reason, "meta": dict(d.meta),
-                                  "settings": s, "stake_step": self.stakes.step, "expiry_seconds": expiry,
+                                  "asset_id": d.asset, "reason": d.reason, "meta": dict(meta),
+                                  "settings": s, "effective_settings": effective, "stake_step": self.stakes.step, "expiry_seconds": expiry,
                                   "shadow_id": shadow_id, "shadow_hypo_dir": hypo_dir,
                                   "shadow_entry_price": entry_px, "original_direction": original_direction})
         await self._repo.update_trade(self.user_id, ref, status="open", broker_trade_id=trade_id)
@@ -944,16 +1025,22 @@ class UserWorker:
 
     async def _track(self, broker, ref, trade_id, stake, payout, timeout, info) -> None:
         recover: Decision | None = None
+        completed = False
+        asset_id = info.get("asset_id")
         try:
             out = await broker.outcome(trade_id, timeout)
             profit = compute_profit(out, stake, payout)
-            original = info.get("settings", self.settings)
+            original = info.get("effective_settings", info.get("settings", self.settings))
             self.stakes.step = info.get("stake_step", 0)
             asset_id = info.get("asset_id")
             should_rotate = self.stakes.record(
                 original, out.result if profit is not None else "unknown", asset=asset_id
             )
-            if should_rotate and asset_id and original == self.settings:
+            if should_rotate and asset_id and info.get("settings", self.settings) == self.settings:
+                # Preserve legacy forced rotation only when history is not supported.
+                if callable(getattr(broker, "candle_history", None)):
+                    should_rotate = False
+            if should_rotate and asset_id and info.get("settings", self.settings) == self.settings:
                 reader = getattr(broker, 'rotation_market', None)
                 if callable(reader):
                     self._rotation_pending = (asset_id, info.get('asset') or asset_id, 'loss')
@@ -997,6 +1084,7 @@ class UserWorker:
                 await self._on_settled(info.get("mode") or self.settings.mode)
                 if not self._rotation_pending and info.get("settings", self.settings) == self.settings:
                     recover = self._recovery_decision(out.result, info)
+                completed = recover is None and out.result in ("win", "loss")
         except asyncio.CancelledError:
             raise  # left 'open'; the next session adopts it
         except Exception as exc:
@@ -1009,17 +1097,25 @@ class UserWorker:
             self._trackers.pop(ref, None)
             self._open_stakes.pop(ref, None)
             self._open_until.pop(ref, None)
-        if recover is not None and not self._stop.is_set():
-            try:
-                await self._try_trade(broker, recover, self.settings, (), pushed=True)
-            except asyncio.CancelledError:
-                raise
-            except Exception as exc:
-                log.warning("martingale recovery trade failed for user %s (%s)", self.user_id, type(exc).__name__)
-
-        if not self._trackers:
-            self._martingale_active = False
+        if self._sequence:
+            if recover is not None:
+                self._recovery_pending = (recover, {**info, "ref": ref})
+                await self._process_recovery(broker)
+            elif completed:
+                self._sequence["status"] = "completed_success" if out.result == "win" else "entire_sequence_lost"
+                await self._record_sequence(info, ref)
+                self._sequence = None
+                self._martingale_active = False
+                self.stakes.step = 0
+            else:
+                self._sequence["status"] = "unresolved"
+                self._sequence["step"] = info.get("stake_step", 0)
+                self.stakes.step = info.get("stake_step", 0)
+                await self._record_sequence(info, ref)
+        if not self._trackers and not self.sequence_protected:
             self.stakes.step = 0
+            if completed and asset_id:
+                self._schedule_reassessment(broker, asset_id)
 
     async def _check_payout_floor(self, broker: BrokerClient, s: TradingSettings) -> None:
         """Rotate away when the active asset's live payout drops below 80%."""
@@ -1054,7 +1150,7 @@ class UserWorker:
     async def _rotate_asset(self, broker: BrokerClient, old_symbol: str, old_name: str, reason: str = 'loss') -> str | None:
         """Read once, persist once, then announce success."""
         async with self._execution_lock:
-            if self._stop.is_set() or self._trackers or self._martingale_active or self.stakes.step > 0:
+            if self._stop.is_set() or self._trackers or self.sequence_protected:
                 return None
             self._rotation_retry_at = self._clock.monotonic() + 10
             original = self.settings
@@ -1146,10 +1242,11 @@ class UserWorker:
         the same asset and direction. A win, or a loss on the last step, resets to base and waits for a signal."""
         s = self.settings
         stake_mode = self.experiment.trading_type if self.experiment else s.stake_mode
-        if result != "loss" or stake_mode != "martingale" or self.stakes.step == 0 or not info.get("asset_id"):
+        if result not in ("loss", "draw") or stake_mode != "martingale" or self.stakes.step == 0 or not info.get("asset_id"):
             return None
         meta = {k: v for k, v in (info.get("meta") or {}).items() if k not in ("signal_id", "source")}
         meta["martingale_recovery"] = True
+        meta["original_direction"] = info.get("original_direction", meta.get("original_direction", info["direction"]))
         expiry = info.get("expiry_seconds") or (self.experiment.expiry_seconds if self.experiment else TRADE_EXPIRY_SECONDS)
         return Decision(info["asset_id"], info["direction"], expiry, info.get("reason") or "", meta)
 
@@ -1193,3 +1290,159 @@ class UserWorker:
             self._spawn_tracker(broker, t.client_ref, t.broker_trade_id, t.stake, t.payout, 90,
                                 info={"mode": t.mode, "asset": str(t.meta.get("asset_name") or t.asset),
                                       "direction": t.direction, "setup": t.reason or ""})
+
+    async def _record_sequence(self, info: dict, ref: str) -> None:
+        if not self._sequence or not ref:
+            return
+        try:
+            trades = await self._repo.recent_trades(self.user_id, 10)
+            target = next((t for t in trades if t.client_ref == ref), None)
+            if target:
+                meta = dict(target.meta or {})
+                meta["sequence_id"] = self._sequence.get("id")
+                meta["sequence_status"] = self._sequence.get("status")
+                meta["sequence_step"] = self._sequence.get("step")
+                await self._repo.update_trade(self.user_id, ref, meta=meta)
+        except Exception:
+            log.warning("failed to record sequence for trade %s", ref)
+
+    async def _process_recovery(self, broker: BrokerClient) -> None:
+        if not self._recovery_pending or self._trackers or self._stop.is_set():
+            return
+        recover, info = self._recovery_pending
+        ref = info.get("ref", "")
+        now = self._clock.utcnow().timestamp()
+
+        settled_at_ts = info.get("settled_at_ts", now)
+        if now - settled_at_ts > 60:
+            log.info("recovery expired for sequence %s", self._sequence.get("id") if self._sequence else "")
+            if self._sequence:
+                self._sequence["status"] = "expired"
+                await self._record_sequence(info, ref)
+                self._sequence = None
+            self._recovery_pending = None
+            self._martingale_active = False
+            self.stakes.step = 0
+            return
+
+        reader = getattr(broker, "candle_history", None)
+        if callable(reader):
+            candles = ()
+            try:
+                raw = await asyncio.wait_for(reader(recover.asset, 60, 60 * 35), timeout=5)
+                readiness = ready_history(raw, now)
+                candles = readiness.candles if readiness.ready else ()
+            except Exception:
+                candles = ()
+
+            orig_context = (
+                recover.meta.get("original_context")
+                or info.get("meta", {}).get("original_context")
+                or {}
+            )
+            mrvc_result = validate_recovery_thesis(candles, orig_context, now)
+            self.last_intelligence["mrvc"] = {
+                "decision": mrvc_result.decision.value,
+                "reason": mrvc_result.reason,
+                "asset": recover.asset,
+                "at": now,
+            }
+
+            if mrvc_result.decision == MRVCDecision.INVALIDATED:
+                log.info("MRVC invalidated recovery for user %s on %s: %s", self.user_id, recover.asset, mrvc_result.reason)
+                self._alert(
+                    f"⚠️ Martingale Recovery Aborted: Market structure invalidated setup thesis ({mrvc_result.reason}). Resetting sequence."
+                )
+                if self._sequence:
+                    self._sequence["status"] = "mrvc_invalidated"
+                    await self._record_sequence(info, ref)
+                    self._sequence = None
+                self._recovery_pending = None
+                self._martingale_active = False
+                self.stakes.step = 0
+                self._schedule_reassessment(broker, recover.asset)
+                return
+
+            if mrvc_result.decision in (MRVCDecision.DATA_UNAVAILABLE, MRVCDecision.UNCERTAIN):
+                self._recovery_retry_at = self._clock.monotonic() + 5.0
+                return
+
+        recover.meta["mrvc_approved_at"] = now
+        if self._sequence:
+            recover.meta["sequence_id"] = self._sequence["id"]
+        self._recovery_pending = None
+        try:
+            await self._try_trade(broker, recover, self.settings, (), pushed=True)
+        except Exception as exc:
+            log.warning("martingale recovery trade failed for user %s (%s)", self.user_id, type(exc).__name__)
+            self._recovery_pending = (recover, info)
+            self._recovery_retry_at = self._clock.monotonic() + 5.0
+
+    def _schedule_reassessment(self, broker: BrokerClient, asset_id: str) -> None:
+        if self.sequence_protected or self._rotation_pending:
+            return
+        if self._intelligence_task and not self._intelligence_task.done():
+            return
+        self._intelligence_task = asyncio.create_task(
+            self._run_reselection(broker, asset_id),
+            name=f"reselection-{self.user_id}"
+        )
+
+    async def _run_reselection(self, broker: BrokerClient, current_asset: str) -> None:
+        async with self._intelligence_lock:
+            try:
+                reader = getattr(broker, "candle_history", None)
+                if not callable(reader):
+                    return
+                if self.sequence_protected or self._stop.is_set():
+                    return
+                now = self._clock.utcnow().timestamp()
+                payouts = await broker.payouts()
+                rows = []
+                assets_fn = getattr(broker, "assets", None)
+                if callable(assets_fn):
+                    rows = await assets_fn()
+                if not rows:
+                    rows = [{"symbol": s, "is_active": True} for s in payouts.keys()]
+
+                cooling = frozenset([current_asset]) if (now - self._last_reselection_switch < SWITCH_COOLDOWN_SECONDS) else frozenset()
+
+                eval_res = await evaluate_assets(
+                    broker, rows, payouts, current_asset,
+                    minimum=self.settings.min_payout, now=now, cooling=cooling
+                )
+                self.last_intelligence["reselection"] = {
+                    "chosen": eval_res.chosen,
+                    "reason": eval_res.reason,
+                    "ranking": eval_res.ranking[:5],
+                    "at": now,
+                }
+                if eval_res.chosen is None:
+                    self._selection_idle = True
+                    log.info("No ready eligible asset found during reselection; setting worker idle")
+                    return
+
+                self._selection_idle = False
+                if eval_res.chosen != current_asset:
+                    if now - self._last_reselection_switch < SWITCH_COOLDOWN_SECONDS:
+                        return
+                    async with self._execution_lock:
+                        if self.sequence_protected or self._trackers or self._stop.is_set():
+                            return
+                        old_symbol = self.settings.symbol_otc
+                        new_symbol = eval_res.chosen
+                        self._last_reselection_switch = now
+                        self._selection_after = self._clock.utcnow()
+                        updated = replace(self.settings, symbol_otc=new_symbol)
+                        await self._repo.save_settings(self.user_id, updated)
+                        self.settings = updated
+                        if eval_res.chosen in eval_res.histories:
+                            self._warm_history[new_symbol] = eval_res.histories[new_symbol]
+                        self._selected_asset = new_symbol
+                        self._alert(f"🔄 Asset Rotated: Switched active asset to {new_symbol} (Payout: {eval_res.payout}%, Score leader).")
+                        if self._wake:
+                            self._wake.set()
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                log.warning("error in reselection task for %s: %s", self.user_id, exc)

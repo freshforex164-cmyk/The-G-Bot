@@ -130,3 +130,22 @@
 - **Administrator Security**: Strictly enforced admin-only access across `telegram_bot.py`, `telegram_core.py`, and `autotrade_commands.py`. Non-admin users cannot execute or trigger lab actions via crafted callbacks or direct commands.
 - **Error Sanitization**: Sanitized all error replies to prevent leaking API tokens, passwords, raw SSIDs, or database connection strings.
 - **Automated Verification**: Comprehensive test suite `tests/test_strategy_lab_telegram.py` (16 test methods) and backend `autotrade/tests/test_strategy_lab.py` (22 test methods) all passing; 643 total tests passing, 0 regressions.
+
+## Dynamic Asset Intelligence & Structure-Aware Martingale (MRVC) (2026-12-15)
+- **Dynamic Post-Trade Asset Reselection**:
+  - Automatically reassesses asset quality after each settled trade in Fixed mode and upon cycle completion or invalidation in Martingale mode.
+  - Re-evaluates assets through the existing `score_candles` / `best_asset` scorer, enforcing an 8-point score hysteresis (`SCORE_HYSTERESIS`) and 180s switching cooldown (`SWITCH_COOLDOWN_SECONDS`) to avoid churn.
+  - Strict market-data readiness check (`ready_history`) validates >= 30 closed 1m candles, clean OHLC, non-zero ATR, confirmed swing structure, and >= 80% payout before activation.
+  - If no candidate satisfies criteria, sets worker idle (`no_ready_eligible_asset`) without falling back to random assets.
+- **Market Structure-Aware Martingale Recovery Validation (MRVC)**:
+  - Validates the original strategy setup thesis (`validate_recovery_thesis`) against confirmed closed candles before placing recovery orders.
+  - Only confirmed opposite regimes invalidate the thesis; consolidation remains uncertain; intrabar wicks are ignored.
+  - If invalidated, cleanly aborts the sequence, resets the Martingale stake to base, updates the trade status (`mrvc_invalidated`), and triggers asset reassessment.
+  - Full Reverse mode compatibility: consistently evaluates the original strategy signal and swing levels rather than the reversed execution direction.
+- **Unified Mode Coordination**:
+  - Prevents mid-sequence asset rotation or settings modifications while a Martingale sequence is in progress (`sequence_protected`).
+  - Serializes configuration updates with order submission and rotation via `_execution_lock`.
+  - Blocks concurrent experiment overrides during active sequences.
+- **Automated Verification**:
+  - Added test suites `autotrade/tests/test_mrvc.py` (6 tests), `autotrade/tests/test_dynamic_reselection.py` (3 tests), and `autotrade/tests/test_mode_coordination.py` (3 tests).
+  - All 695 tests passing across the repository (355 autotrade, 340 root, 4 postgres skipped).

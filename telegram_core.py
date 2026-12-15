@@ -1339,6 +1339,7 @@ class SubscriberFanoutNotifier:
             "setup": setup_label(signal.setup)[:48],     # card name, e.g. "Uptrend Pullback"
             "asset_name": str(getattr(signal, "asset_name", "") or "")[:48],
             "valid_until": valid_until.isoformat(),
+            **({"original_context": signal.context} if signal.context else {}),
         }
 
     async def _mirror_one(self, chat_id: Any, payload: dict[str, Any], signal: Signal | None = None) -> None:

@@ -190,9 +190,24 @@ class TradingManager:
             if "route_assets" in changes:
                 changes["route_assets"] = tuple(str(a) for a in changes["route_assets"])
             new = cur.with_changes(**changes).validate(self.cfg)
+            worker = self._workers.get(user_id)
+            if worker and hasattr(worker, "assert_configuration_change"):
+                worker.assert_configuration_change(new)
             if new.stake_mode == MARTINGALE and (cur.stake_mode != MARTINGALE or new.mode != cur.mode):
                 await self._qualify_martingale(user_id, new)
-            await self.repo.save_settings(user_id, new)
+            if worker and hasattr(worker, "_execution_lock"):
+                if hasattr(worker, "assert_configuration_change"):
+                    worker.assert_configuration_change(new)
+                # Serialize persistence and application with order submission / rotation.
+                async with worker._execution_lock:
+                    if getattr(worker, "sequence_protected", False) and new != worker.settings:
+                        raise SettingsError("Wait for the unresolved Martingale sequence before changing settings.")
+                    await self.repo.save_settings(user_id, new)
+                    worker.settings = new
+                if hasattr(worker, "apply_settings"):
+                    worker.apply_settings(new)
+            else:
+                await self.repo.save_settings(user_id, new)
             worker = self._workers.get(user_id)
             if worker and self.is_running(user_id):
                 worker.apply_settings(new)
@@ -385,6 +400,10 @@ class TradingManager:
             if exp is not None and exp.status == "running":
                 raise SettingsError("Experiment requires an active verified Demo account.")
             return
+        if getattr(worker, "sequence_protected", False) and exp != getattr(worker, "experiment", None):
+            raise SettingsError("An unresolved Martingale sequence owns its experiment; stop trading before changing experiments.")
+        if hasattr(worker, "_execution_lock") and worker._execution_lock.locked() and exp != getattr(worker, "experiment", None):
+            raise SettingsError("An order decision is in progress; retry the experiment change shortly.")
         if exp is not None and exp.status == "running":
             if worker.settings.mode != DEMO or worker._client_is_demo is not True or worker._broker is None or worker.status not in (WorkerStatus.RUNNING, WorkerStatus.PAUSED):
                 raise SettingsError("Experiment requires an active verified Demo account.")

@@ -31,6 +31,11 @@ class PriceActionExecution:
         self._last_received = None
         self._symbol: str | None = None
 
+    def seed_history(self, symbol: str, candles) -> None:
+        self._symbol = symbol
+        self.candles.closed.extend(candles)
+        self.strategy.bootstrap(tuple(candles))
+
     def required_symbols(self, s: TradingSettings) -> tuple[str, ...]:
         return (s.symbol_otc,)
 
@@ -62,7 +67,7 @@ class PriceActionExecution:
         if signal is None:
             return None
         return Decision(asset=signal.pair, direction="CALL" if signal.direction == "BUY" else "PUT",
-                        expiry_seconds=60, reason=signal.setup, meta={"candle_time": closed.time})
+                        expiry_seconds=60, reason=signal.setup, meta={"candle_time": closed.time, "original_context": dict(signal.context)})
 
 
 class MultiAssetStrategy:

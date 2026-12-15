@@ -123,6 +123,17 @@ class SettingsPatch(BaseModel):
     route_assets: list[str] | None = Field(None, max_length=4)
 
 
+class OriginalSignalContext(BaseModel):
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+    setup: Literal["UP_CONTINUATION_BUY", "UP_PULLBACK_SELL", "DOWN_CONTINUATION_SELL", "DOWN_PULLBACK_BUY"]
+    direction: Literal["BUY", "SELL"]
+    regime: Literal["UPTREND", "DOWNTREND"]
+    candle_time: int = Field(ge=0)
+    asset: str = Field(min_length=3, max_length=32, pattern=r"^[A-Za-z0-9_#-]+$")
+    swing_level: float | None = None
+    pullback_extreme: float | None = None
+
+
 class SignalIn(BaseModel):
     """A signal GBot just delivered to this user in Telegram."""
     model_config = ConfigDict(extra="forbid")
@@ -131,6 +142,7 @@ class SignalIn(BaseModel):
     direction: Literal["BUY", "SELL", "CALL", "PUT"]
     expiry_seconds: Literal[60] = 60
     setup: str = Field("", max_length=48)
+    original_context: OriginalSignalContext | None = None
     asset_name: str = Field("", max_length=48)       # display name for trade alerts, e.g. "EUR/USD OTC"
     valid_until: datetime | None = None
 
@@ -368,6 +380,8 @@ def create_app(rt: Runtime, auth: Callable[..., Principal] | None = None, *,
         """GBot hands each signal for an auto-trading user to their running bot (risk rules apply)."""
         direction = "CALL" if body.direction in ("BUY", "CALL") else "PUT"
         meta = {"asset_name": body.asset_name} if body.asset_name else {}
+        if body.original_context is not None:
+            meta["original_context"] = body.original_context.model_dump()
         decision = Decision(asset=body.asset, direction=direction, expiry_seconds=60,
                             reason=body.setup or "gbot_signal", signal_id=body.signal_id,
                             valid_until=body.valid_until, meta=meta)

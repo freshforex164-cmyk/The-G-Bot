@@ -56,3 +56,10 @@ Strategy/filter changes are outside this UI-only request.
 - [x] Monotonic execution timing instrumentation (receipt, decision, risk, order submission, broker ack).
 - [x] Automated suites: root 284 passed; autotrade 300 passed, 4 postgres skipped; new test suite test_balance_cache_and_dedup.py 9 passed.
 - [ ] Live Oracle VPS, Telegram, and broker verification: NOT RUN.
+
+## Dynamic intelligence request (work scoped to /tmp/gb only)
+- [x] Verify HEAD and report architecture/ownership/risks before code edits.
+- [x] Implement settlement-triggered readiness-aware reselection through existing scorer.
+- [x] Implement original-thesis MRVC and protected unresolved recovery lifecycle.
+- [x] Coordinate user/laboratory configuration changes and diagnostics.
+- [x] Run full pytest and commit tested changes to GitHub main using REST; no VPS deployment.
