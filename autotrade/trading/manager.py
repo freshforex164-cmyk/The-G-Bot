@@ -18,6 +18,7 @@ from .risk import RiskManager
 from .strategy import STRATEGIES
 from .worker import UserWorker, WorkerStatus
 from .experiment import ExperimentConfig, ExperimentState
+from lab_diagnostics import traced
 from .statistics import calculate_actual_statistics, calculate_shadow_statistics
 from datetime import datetime, timezone
 from dataclasses import replace
@@ -377,21 +378,58 @@ class TradingManager:
                 await self._mark_stopped(user_id)
         return n
 
+    @traced("MANAGER")
     def set_experiment(self, user_id: str, exp: ExperimentConfig | None) -> None:
         worker = self._workers.get(user_id)
-        if worker is not None:
+        if worker is None:
+            if exp is not None and exp.status == "running":
+                raise SettingsError("Experiment requires an active verified Demo account.")
+            return
+        if exp is not None and exp.status == "running":
+            if worker.settings.mode != DEMO or worker._client_is_demo is not True or worker._broker is None or worker.status not in (WorkerStatus.RUNNING, WorkerStatus.PAUSED):
+                raise SettingsError("Experiment requires an active verified Demo account.")
+        states = getattr(self, "_lab_paused_states", None)
+        if states is None:
+            self._lab_paused_states = states = {}
+        key = (user_id, exp.id) if exp is not None else None
+        if exp is not None and exp.status in ("paused", "stopped"):
+            if exp.status == "paused" and worker.experiment is not None and worker.experiment.id == exp.id:
+                states[key] = worker.experiment_state
+            elif exp.status == "stopped":
+                states.pop(key, None)
+            # No experimental direction/stake overrides while paused or stopped.
+            worker.set_experiment(None)
+        elif key in states and states[key] is not None:
+            worker.experiment = exp
+            worker.experiment_state = states.pop(key)
+            worker.experiment_state.config = exp
+            worker.experiment_state.status = exp.status
+        elif exp is not None and worker.experiment is not None and worker.experiment.id == exp.id:
+            worker.experiment = exp
+            if worker.experiment_state is not None:
+                worker.experiment_state.config = exp
+                worker.experiment_state.status = exp.status
+        else:
             worker.set_experiment(exp)
 
     def get_experiment(self, user_id: str) -> ExperimentConfig | None:
         worker = self._workers.get(user_id)
         return worker.get_experiment() if worker is not None else None
 
+    @traced("MANAGER")
     async def lab_stats(self, user_id: str, experiment_id: str | None = None) -> dict[str, Any]:
         worker = self._workers.get(user_id)
         exp = worker.get_experiment() if worker is not None else None
         baseline = None
-        if exp and exp.stats_baseline_at:
-            baseline = datetime.fromtimestamp(exp.stats_baseline_at, tz=timezone.utc)
+        stored_baseline = await self.repo.get_lab_baseline(user_id, experiment_id)
+        if experiment_id is not None:
+            global_baseline = await self.repo.get_lab_baseline(user_id)
+            stored_baseline = max(v for v in (stored_baseline, global_baseline) if v is not None) if stored_baseline is not None or global_baseline is not None else None
+            exp = await self.repo.get_experiment(experiment_id)
+        if stored_baseline is None and exp and (experiment_id is None or exp.id == experiment_id):
+            stored_baseline = exp.stats_baseline_at
+        if stored_baseline is not None:
+            baseline = datetime.fromtimestamp(stored_baseline, tz=timezone.utc)
         trades = await self.repo.get_all_trades_for_stats(user_id, since=baseline, experiment_id=experiment_id)
         shadow_trades = await self.repo.list_shadow_trades(user_id, experiment_id=experiment_id, since=baseline)
         actual_stats = calculate_actual_statistics(trades, baseline_time=baseline, experiment_id=experiment_id)
@@ -402,13 +440,17 @@ class TradingManager:
             "experiment": exp.to_snapshot() if exp else None,
         }
 
+    @traced("MANAGER")
     async def reset_lab_stats(self, user_id: str, experiment_id: str | None = None) -> float:
         worker = self._workers.get(user_id)
         now_ts = self._clock.utcnow().timestamp()
-        if worker is not None and worker.experiment:
+        await self.repo.save_lab_baseline(user_id, experiment_id, now_ts)
+        if worker is not None and worker.experiment and (experiment_id is None or worker.experiment.id == experiment_id):
             updated = replace(worker.experiment, stats_baseline_at=now_ts)
-            worker.set_experiment(updated)
             await self.repo.save_experiment(updated)
+            worker.experiment = updated
+            if worker.experiment_state is not None:
+                worker.experiment_state.config = updated
         return now_ts
 
     async def shutdown(self) -> None:

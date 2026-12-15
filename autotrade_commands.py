@@ -17,6 +17,8 @@ import time
 from typing import Any, Awaitable, Callable
 
 from autotrade_client import AutotradeClient, AutotradeError
+from lab_diagnostics import scope as lab_scope, event as lab_event, category as lab_category
+from datetime import datetime, timezone
 
 logger = logging.getLogger(__name__)
 
@@ -500,13 +502,19 @@ class AutotradeCommands:
             await self._send(chat_id, text, reply_markup=markup)
 
     def _lab_error_message(self, exc: AutotradeError) -> str:
+        if exc.status == 401:
+            return "⛔ <b>Service Authentication Failed:</b> The bot and service credentials could not be verified. Check that both services use the same configuration."
+        if exc.code in ("invalid_response", "invalid_json"):
+            return "❌ <b>Invalid Service Response:</b> Check that the bot and auto-trading service run the same deployed version."
+        if exc.code in ("database_missing_table", "database_permission", "database_failure"):
+            return "❌ <b>Laboratory Storage Unavailable:</b> Check the service migration and database access logs."
         if exc.status == 404:
             return "❌ <b>Experiment Not Found:</b> The requested experiment ID was not found in the laboratory database."
         if exc.status == 400 or exc.code == "invalid_settings":
             msg = exc.message or ""
             if "demo" in msg.lower():
                 return "❌ <b>Demo Account Required:</b> Experimental trading strictly requires an active, verified Demo account. Switch your account to Demo mode first."
-            return f"❌ <b>Experiment Error:</b> {html.escape(msg or 'Invalid experiment state.')}"
+            return "❌ <b>Experiment Error:</b> Check the experiment ID and state, then try again."
         if exc.status == 403:
             return "⛔ <b>Access Denied:</b> Administrator credentials required for this laboratory operation."
         if exc.status == 0 or "timeout" in str(exc.code).lower():
@@ -525,6 +533,9 @@ class AutotradeCommands:
             command = "at_session"
         if command in ("lab", "at_lab"):
             command = "at_lab"
+        if command == "at_lab":
+            await self._handle_lab(chat_id, sender_id, args, is_admin=is_admin)
+            return
         if command in ADMIN_COMMANDS and not is_admin:
             return                                  # same as other admin commands: silent
         if self.client is None:
@@ -547,6 +558,28 @@ class AutotradeCommands:
                 await self.reply(chat_id, self._lab_error_message(exc), markup=markup, parse_mode="HTML")
             else:
                 await self.reply(chat_id, error_text(exc))
+
+    async def _handle_lab(self, chat_id, sender_id, args, *, is_admin):
+        action = args.split(":", 1)[0].split(" ", 1)[0].strip().lower() or "menu"
+        with lab_scope(action) as cid:
+            start = time.monotonic()
+            if not is_admin or sender_id is None:
+                lab_event("LAB_OPERATION_FAILED", stage="telegram_authorization", error_category="authorization")
+                return
+            lab_event("LAB_AUTHORIZATION_SUCCESS", stage="telegram")
+            try:
+                if self.client is None:
+                    raise AutotradeError(0, "unreachable")
+                await self._run("at_lab", chat_id, int(sender_id), args.strip())
+                lab_event("LAB_OPERATION_COMPLETED", stage="telegram", duration_ms=round((time.monotonic()-start)*1000, 2))
+            except Exception as exc:
+                lab_event("LAB_OPERATION_FAILED", stage="telegram", exception_class=type(exc).__name__, error_category=lab_category(exc), duration_ms=round((time.monotonic()-start)*1000, 2))
+                safe = self._lab_error_message(exc) if isinstance(exc, AutotradeError) else "❌ <b>Laboratory Operation Failed:</b> The action could not be completed. Use the reference below to check service logs."
+                markup = {"inline_keyboard": [[{"text": "🧪 Lab Menu", "callback_data": "lab:menu"}, {"text": "🏠 Main Menu", "callback_data": "menu:main"}]]}
+                try:
+                    await self.reply(chat_id, safe + f"\nReference: <code>{cid}</code>", markup=markup, parse_mode="HTML")
+                except Exception as delivery:
+                    lab_event("LAB_OPERATION_FAILED", stage="telegram_response", exception_class=type(delivery).__name__, error_category="telegram_delivery")
 
     async def _run(self, command: str, chat_id: int, uid: int, args: str) -> None:
         c = self.client
@@ -657,7 +690,7 @@ class AutotradeCommands:
 
             if sub == "stats":
                 exp_id = extra[0] if extra else None
-                data = await c.get_lab_stats(exp_id)
+                data = await c.get_lab_stats(exp_id, admin_uid=uid)
                 actual = data.get("actual", {})
                 exp_info = data.get("experiment")
                 title = "🧪 <b>Strategy Laboratory · Statistics</b>"
@@ -706,7 +739,7 @@ class AutotradeCommands:
 
             elif sub == "shadow":
                 exp_id = extra[0] if extra else None
-                data = await c.get_lab_stats(exp_id)
+                data = await c.get_lab_stats(exp_id, admin_uid=uid)
                 shadow = data.get("shadow", {})
                 lines = [
                     "👁️ <b>Strategy Laboratory · Shadow Tracking</b>",
@@ -734,8 +767,10 @@ class AutotradeCommands:
             elif sub == "reset":
                 if extra and extra[0].lower() == "confirm":
                     exp_id = extra[1] if len(extra) > 1 else None
-                    res = await c.reset_lab_stats(exp_id)
+                    res = await c.reset_lab_stats(exp_id, admin_uid=uid)
                     ts = res.get("stats_baseline_at", "")
+                    if isinstance(ts, (int, float)):
+                        ts = datetime.fromtimestamp(ts, timezone.utc).isoformat()
                     ts_info = f" at <code>{html.escape(ts)}</code>" if ts else ""
                     text = (
                         "🔄 <b>Statistics Baseline Reset</b>\n\n"
@@ -770,7 +805,7 @@ class AutotradeCommands:
                     await self.reply(chat_id, text, markup=markup, parse_mode="HTML")
 
             elif sub in ("experiments", "exps"):
-                exps = await c.list_lab_experiments()
+                exps = await c.list_lab_experiments(admin_uid=uid)
                 if not exps:
                     text = (
                         "🧪 <b>Strategy Laboratory · Experiments</b>\n\n"
@@ -832,7 +867,7 @@ class AutotradeCommands:
                     }
                     await self.reply(chat_id, text, markup=markup, parse_mode="HTML")
                     return
-                res = await c.start_lab_experiment(exp_id)
+                res = await c.start_lab_experiment(exp_id, admin_uid=uid)
                 text = (
                     f"▶️ <b>Experiment Started:</b> <code>{html.escape(res.get('name', exp_id))}</code>\n\n"
                     f"<b>Experiment ID:</b> <code>{html.escape(exp_id)}</code>\n"
@@ -867,7 +902,7 @@ class AutotradeCommands:
                     }
                     await self.reply(chat_id, text, markup=markup, parse_mode="HTML")
                     return
-                res = await c.pause_lab_experiment(exp_id)
+                res = await c.pause_lab_experiment(exp_id, admin_uid=uid)
                 text = (
                     f"⏸️ <b>Experiment Paused:</b> <code>{html.escape(exp_id)}</code>\n\n"
                     "Experimental trading rules are temporarily suspended. "
@@ -888,7 +923,7 @@ class AutotradeCommands:
                     if not exp_id:
                         await self.reply(chat_id, "Usage: <code>/at_lab stop &lt;experiment_id&gt;</code>", parse_mode="HTML")
                         return
-                    res = await c.stop_lab_experiment(exp_id)
+                    res = await c.stop_lab_experiment(exp_id, admin_uid=uid)
                     text = (
                         f"⏹️ <b>Experiment Stopped:</b> <code>{html.escape(exp_id)}</code>\n\n"
                         "Experimental trading deactivated. The trading worker has been returned to standard baseline settings."

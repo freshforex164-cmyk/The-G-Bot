@@ -17,6 +17,7 @@ from typing import Any
 import telegram_core as core
 from asset_recommendations import recommended_symbols
 from autotrade_commands import ALL_COMMANDS, AUTOTRADE_ADMIN_COMMANDS
+from lab_diagnostics import scope as lab_scope, event as lab_event, callback as lab_callback
 from market_assets import CATALOG, CATEGORIES
 from notifications import TelegramSendError
 
@@ -295,6 +296,9 @@ class TelegramCommandHandler(core.TelegramCommandHandler):
                 task.add_done_callback(self._nav_tasks.discard)
                 return
             elif data == "lab" or data.startswith("lab:"):
+                action = data.split(":")[1] if ":" in data else "menu"
+                with lab_scope(action) as lab_cid:
+                    lab_event("LAB_CALLBACK_RECEIVED")
                 callback_id = callback.get("id")
                 if callback_id is not None:
                     try:
@@ -314,10 +318,11 @@ class TelegramCommandHandler(core.TelegramCommandHandler):
                 if message_id != known:
                     return
                 if not self._is_admin(sender_id, chat_id):
-                    logger.warning("Unauthorized lab callback %s by sender %s in chat %s", data, sender_id, chat_id)
+                    with lab_scope(action, lab_cid):
+                        lab_event("LAB_OPERATION_FAILED", stage="telegram_authorization", error_category="authorization")
                     return
                 sub = data.split(":", 1)[1] if ":" in data else "menu"
-                task = asyncio.create_task(self._navigate_locked(chat_id, f"lab:{sub}", sender_id))
+                task = asyncio.create_task(lab_callback(self._navigate_locked(chat_id, f"lab:{sub}", sender_id), action, lab_cid))
                 self._nav_tasks = getattr(self, "_nav_tasks", set())
                 self._nav_tasks.add(task)
                 task.add_done_callback(self._nav_tasks.discard)

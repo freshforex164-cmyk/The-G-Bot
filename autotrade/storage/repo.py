@@ -10,6 +10,7 @@ from typing import Any, Protocol
 from ..trading.models import TradeRecord, TradingSettings
 from ..trading.shadow import ShadowRecord
 from ..trading.experiment import ExperimentConfig
+from lab_diagnostics import traced
 
 
 @dataclass
@@ -64,6 +65,8 @@ class Repository(Protocol):
     async def save_balance(self, row: BalanceRow) -> None: ...
     async def get_balances(self, user_id: str) -> dict[str, BalanceRow]: ...
     async def audit(self, user_id: str | None, event: str, detail: dict[str, Any]) -> None: ...
+    async def get_lab_baseline(self, user_id: str, experiment_id: str | None = None) -> float | None: ...
+    async def save_lab_baseline(self, user_id: str, experiment_id: str | None, timestamp: float) -> None: ...
     # Strategy Lab & Shadow records
     async def insert_shadow_trade(self, record: ShadowRecord) -> None: ...
     async def update_shadow_trade(self, record_id: str, **changes: Any) -> None: ...
@@ -104,6 +107,7 @@ class InMemoryRepository:
         self.audit_log: list[tuple[str | None, str, dict[str, Any]]] = []
         self.shadow_records: list[ShadowRecord] = []
         self.experiments: dict[str, ExperimentConfig] = {}
+        self.lab_baselines: dict[tuple[str, str], float] = {}
 
     async def upsert_credential(self, row: CredentialRow) -> None:
         self.credentials[(row.user_id, row.kind)] = copy.deepcopy(row)
@@ -190,6 +194,7 @@ class InMemoryRepository:
                 for k, v in changes.items():
                     setattr(r, k, v)
 
+    @traced("DATABASE")
     async def list_shadow_trades(self, user_id: str, experiment_id: str | None = None, since: datetime | None = None) -> list[ShadowRecord]:
         rows = [
             copy.deepcopy(r) for r in self.shadow_records
@@ -199,15 +204,19 @@ class InMemoryRepository:
         ]
         return rows
 
+    @traced("DATABASE")
     async def save_experiment(self, exp: ExperimentConfig) -> None:
         self.experiments[exp.id] = copy.deepcopy(exp)
 
+    @traced("DATABASE")
     async def get_experiment(self, experiment_id: str) -> ExperimentConfig | None:
         return copy.deepcopy(self.experiments.get(experiment_id))
 
+    @traced("DATABASE")
     async def list_experiments(self) -> list[ExperimentConfig]:
         return [copy.deepcopy(exp) for exp in self.experiments.values()]
 
+    @traced("DATABASE")
     async def get_all_trades_for_stats(self, user_id: str, since: datetime | None = None, experiment_id: str | None = None) -> list[TradeRecord]:
         rows = [
             copy.deepcopy(t) for t in self.trades
@@ -216,3 +225,11 @@ class InMemoryRepository:
             and (experiment_id is None or t.meta.get("experiment_id") == experiment_id)
         ]
         return rows
+
+    @traced("DATABASE")
+    async def get_lab_baseline(self, user_id, experiment_id=None):
+        return self.lab_baselines.get((user_id, experiment_id or ""))
+
+    @traced("DATABASE")
+    async def save_lab_baseline(self, user_id, experiment_id, timestamp):
+        self.lab_baselines[(user_id, experiment_id or "")] = timestamp

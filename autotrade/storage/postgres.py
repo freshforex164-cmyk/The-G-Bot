@@ -11,6 +11,7 @@ from typing import Any
 from ..trading.models import TradeRecord, TradingSettings
 from ..trading.shadow import ShadowRecord
 from ..trading.experiment import ExperimentConfig
+from lab_diagnostics import traced
 from .repo import BalanceRow, BotState, CredentialRow
 from .transient import is_transient
 
@@ -19,6 +20,14 @@ log = logging.getLogger("autotrade.postgres")
 # Always applied at start-up (idempotent), even without AUTOTRADE_APPLY_SCHEMA, so tables added after the
 # first deploy exist on databases that were set up earlier.
 MIGRATIONS = """
+create table if not exists autotrade_lab_baselines (
+  user_id text not null,
+  experiment_id text not null default '',
+  baseline_at timestamptz not null,
+  primary key (user_id, experiment_id)
+);
+alter table autotrade_lab_baselines enable row level security;
+
 create table if not exists autotrade_balances (
   user_id    text          not null,
   kind       text          not null check (kind in ('demo','real')),
@@ -127,7 +136,7 @@ class PostgresRepository:
             async with self._pool.connection() as conn:
                 await conn.execute(MIGRATIONS)
         except Exception as exc:     # e.g. no CREATE privilege: balances just are not persisted
-            log.warning("auto-trade migrations skipped: %s", exc)
+            log.warning("auto-trade migrations skipped (%s); verify Laboratory tables and privileges", type(exc).__name__)
 
     async def close(self) -> None:
         await self._pool.close()
@@ -283,6 +292,7 @@ class PostgresRepository:
                 "draws": r[6], "win_rate": round(r[4] / decided * 100, 1) if decided else None,
                 "net_profit": round(float(r[7]), 2)}
 
+    @traced("DATABASE")
     async def get_all_trades_for_stats(self, user_id: str, since: datetime | None = None, experiment_id: str | None = None) -> list[TradeRecord]:
         rows = await self._all(
             f"select {_TRADE_SELECT} from autotrade_trades where user_id=%s and (%s::timestamptz is null or opened_at >= %s)",
@@ -319,6 +329,7 @@ class PostgresRepository:
         sets = ", ".join(f"{c}=%s" for c in cols)
         await self._exec(f"update autotrade_shadow_trades set {sets} where id=%s", tuple(vals) + (record_id,))
 
+    @traced("DATABASE")
     async def list_shadow_trades(self, user_id: str, experiment_id: str | None = None, since: datetime | None = None) -> list[ShadowRecord]:
         rows = await self._all(
             f"select {_SHADOW_SELECT} from autotrade_shadow_trades where user_id=%s "
@@ -327,12 +338,14 @@ class PostgresRepository:
         return [_shadow_record(r) for r in rows]
 
     # experiments -----------------------------------------------------------------------------
+    @traced("DATABASE")
     async def save_experiment(self, exp: ExperimentConfig) -> None:
         await self._exec(
             """insert into autotrade_experiments (id, name, config, updated_at) values (%s,%s,%s,now())
                on conflict (id) do update set name=excluded.name, config=excluded.config, updated_at=now()""",
             (exp.id, exp.name, json.dumps(exp.to_snapshot())))
 
+    @traced("DATABASE")
     async def get_experiment(self, experiment_id: str) -> ExperimentConfig | None:
         rows = await self._all("select config from autotrade_experiments where id=%s", (experiment_id,))
         if not rows:
@@ -341,6 +354,7 @@ class PostgresRepository:
         data = raw if isinstance(raw, dict) else json.loads(raw)
         return ExperimentConfig.from_dict(data)
 
+    @traced("DATABASE")
     async def list_experiments(self) -> list[ExperimentConfig]:
         rows = await self._all("select config from autotrade_experiments order by updated_at desc")
         out = []
@@ -381,3 +395,12 @@ class PostgresRepository:
     async def audit(self, user_id, event, detail) -> None:
         await self._exec("insert into autotrade_audit (user_id, event, detail) values (%s,%s,%s)",
                          (user_id, event, json.dumps(detail)))
+
+    @traced("DATABASE")
+    async def get_lab_baseline(self, user_id, experiment_id=None):
+        rows = await self._all("select extract(epoch from baseline_at) from autotrade_lab_baselines where user_id=%s and experiment_id=%s", (user_id, experiment_id or ""))
+        return float(rows[0][0]) if rows else None
+
+    @traced("DATABASE")
+    async def save_lab_baseline(self, user_id, experiment_id, timestamp):
+        await self._exec("insert into autotrade_lab_baselines (user_id, experiment_id, baseline_at) values (%s,%s,to_timestamp(%s)) on conflict (user_id, experiment_id) do update set baseline_at=excluded.baseline_at", (user_id, experiment_id or "", timestamp))

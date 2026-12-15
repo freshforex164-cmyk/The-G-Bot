@@ -165,25 +165,25 @@ class FakeLabClient:
             },
         }
 
-    async def get_lab_stats(self, experiment_id: str | None = None) -> dict[str, Any]:
+    async def get_lab_stats(self, experiment_id: str | None = None, *, admin_uid=None) -> dict[str, Any]:
         self.calls.append(("get_lab_stats", experiment_id))
         if self.fail_error:
             raise self.fail_error
         return self.stats_data
 
-    async def reset_lab_stats(self, experiment_id: str | None = None) -> dict[str, Any]:
+    async def reset_lab_stats(self, experiment_id: str | None = None, *, admin_uid=None) -> dict[str, Any]:
         self.calls.append(("reset_lab_stats", experiment_id))
         if self.fail_error:
             raise self.fail_error
         return {"stats_baseline_at": "2026-12-15T09:00:00+00:00"}
 
-    async def list_lab_experiments(self) -> list[dict[str, Any]]:
+    async def list_lab_experiments(self, *, admin_uid=None) -> list[dict[str, Any]]:
         self.calls.append(("list_lab_experiments", None))
         if self.fail_error:
             raise self.fail_error
         return self.experiments
 
-    async def start_lab_experiment(self, exp_id: str) -> dict[str, Any]:
+    async def start_lab_experiment(self, exp_id: str, *, admin_uid=None) -> dict[str, Any]:
         self.calls.append(("start_lab_experiment", exp_id))
         if self.fail_error:
             raise self.fail_error
@@ -192,7 +192,7 @@ class FakeLabClient:
                 return {**e, "status": "running"}
         raise AutotradeError(404, "not_found", f"Experiment {exp_id} not found")
 
-    async def pause_lab_experiment(self, exp_id: str) -> dict[str, Any]:
+    async def pause_lab_experiment(self, exp_id: str, *, admin_uid=None) -> dict[str, Any]:
         self.calls.append(("pause_lab_experiment", exp_id))
         if self.fail_error:
             raise self.fail_error
@@ -201,7 +201,7 @@ class FakeLabClient:
                 return {**e, "status": "paused"}
         raise AutotradeError(404, "not_found", f"Experiment {exp_id} not found")
 
-    async def stop_lab_experiment(self, exp_id: str) -> dict[str, Any]:
+    async def stop_lab_experiment(self, exp_id: str, *, admin_uid=None) -> dict[str, Any]:
         self.calls.append(("stop_lab_experiment", exp_id))
         if self.fail_error:
             raise self.fail_error

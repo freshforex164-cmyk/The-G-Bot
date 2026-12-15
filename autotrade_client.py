@@ -184,12 +184,22 @@ class AutotradeClient:
         request = urllib.request.Request(f"{self.base_url}{path}", data=data, method=method)
         request.add_header("Authorization", f"Bearer {token}")
         request.add_header("Accept", "application/json")
+        lab_request = path.startswith("/admin/lab/")
+        if lab_request:
+            from lab_diagnostics import context, event
+            current = context.get()
+            if current:
+                request.add_header("X-Lab-Correlation-ID", current[0])
         if data is not None:
             request.add_header("Content-Type", "application/json")
         try:
             with self._open(request, timeout=timeout) as response:
                 raw = response.read()
+                if lab_request:
+                    event("LAB_API_RESPONSE_RECEIVED", http_status=getattr(response, "status", 200))
         except urllib.error.HTTPError as exc:
+            if lab_request:
+                event("LAB_API_RESPONSE_RECEIVED", http_status=exc.code)
             raise self._error(exc.code, exc.read()) from None
         except (urllib.error.URLError, OSError, TimeoutError):
             raise AutotradeError(0, "unreachable") from None
@@ -289,6 +299,63 @@ class AutotradeClient:
         await self._call("POST", "/admin/resume", admin_uid, admin=True)
 
 
+    async def _lab_call(self, method, path, admin_uid, body=None, *, action, experiment_id=None, expected=dict):
+        if admin_uid is None:
+            raise AutotradeError(403, "forbidden")
+        from lab_diagnostics import scope, event, category
+        with scope(action):
+            start = time.monotonic()
+            event("LAB_API_REQUEST_STARTED", experiment_id=experiment_id)
+            try:
+                result = await self._call(method, path, admin_uid, body, admin=True)
+                if not isinstance(result, expected):
+                    raise AutotradeError(502, "invalid_response")
+                if action in ("stats", "shadow") and not (isinstance(result.get("actual"), dict) and isinstance(result.get("shadow"), dict) and (result.get("experiment") is None or isinstance(result.get("experiment"), dict))):
+                    raise AutotradeError(502, "invalid_response")
+                if action == "experiments" and any(not isinstance(e, dict) or not isinstance(e.get("id"), str) or not isinstance(e.get("name"), str) for e in result):
+                    raise AutotradeError(502, "invalid_response")
+                if action in ("start", "pause", "stop", "save") and not (isinstance(result.get("id"), str) and isinstance(result.get("name"), str) and result.get("status") in ("running", "paused", "stopped", "draft")):
+                    raise AutotradeError(502, "invalid_response")
+                if action == "reset" and not isinstance(result.get("stats_baseline_at"), (int, float)):
+                    raise AutotradeError(502, "invalid_response")
+            except (ValueError, TypeError, AttributeError) as exc:
+                event("LAB_OPERATION_FAILED", stage="api_client", exception_class=type(exc).__name__, error_category="invalid_response")
+                raise AutotradeError(502, "invalid_response") from None
+            except AutotradeError as exc:
+                event("LAB_OPERATION_FAILED", stage="api_client", http_status=exc.status, exception_class=type(exc).__name__, error_category=category(exc), duration_ms=round((time.monotonic()-start)*1000, 2))
+                raise
+            return result
+
+    @staticmethod
+    def _lab_id(exp_id):
+        if not isinstance(exp_id, str) or not exp_id.strip():
+            raise AutotradeError(422, "invalid_settings")
+        return urllib.parse.quote(exp_id, safe="")
+
+    async def save_lab_experiment(self, exp_data, *, admin_uid=None):
+        return await self._lab_call("POST", "/admin/lab/experiment", admin_uid, exp_data, action="save")
+
+    async def list_lab_experiments(self, *, admin_uid=None):
+        return await self._lab_call("GET", "/admin/lab/experiments", admin_uid, action="experiments", expected=list)
+
+    async def start_lab_experiment(self, exp_id, *, admin_uid=None):
+        return await self._lab_call("POST", f"/admin/lab/experiment/{self._lab_id(exp_id)}/start", admin_uid, action="start", experiment_id=exp_id)
+
+    async def pause_lab_experiment(self, exp_id, *, admin_uid=None):
+        return await self._lab_call("POST", f"/admin/lab/experiment/{self._lab_id(exp_id)}/pause", admin_uid, action="pause", experiment_id=exp_id)
+
+    async def stop_lab_experiment(self, exp_id, *, admin_uid=None):
+        return await self._lab_call("POST", f"/admin/lab/experiment/{self._lab_id(exp_id)}/stop", admin_uid, action="stop", experiment_id=exp_id)
+
+    async def get_lab_stats(self, experiment_id=None, *, admin_uid=None):
+        query = "?" + urllib.parse.urlencode({"experiment_id": experiment_id}) if experiment_id else ""
+        return await self._lab_call("GET", "/admin/lab/stats" + query, admin_uid, action="stats", experiment_id=experiment_id)
+
+    async def reset_lab_stats(self, experiment_id=None, *, admin_uid=None):
+        query = "?" + urllib.parse.urlencode({"experiment_id": experiment_id}) if experiment_id else ""
+        return await self._lab_call("POST", "/admin/lab/stats/reset" + query, admin_uid, action="reset", experiment_id=experiment_id)
+
+
 class AutotradeRoster:
     """GBot's cached copy of the service's "who is auto-trading" list.
 
@@ -346,26 +413,3 @@ class AutotradeRoster:
             starting = {uid for uid, t in self._added_at.items() if now - t < STARTING_GRACE_SECONDS}
             self._ids, self._fetched_at = set(ids) | (self._ids & starting), now
             return True
-
-    async def save_lab_experiment(self, exp_data: dict[str, Any]) -> dict[str, Any]:
-        return await self._call("POST", "/admin/lab/experiment", json=exp_data)
-
-    async def list_lab_experiments(self) -> list[dict[str, Any]]:
-        return await self._call("GET", "/admin/lab/experiments")
-
-    async def start_lab_experiment(self, exp_id: str) -> dict[str, Any]:
-        return await self._call("POST", f"/admin/lab/experiment/{exp_id}/start")
-
-    async def pause_lab_experiment(self, exp_id: str) -> dict[str, Any]:
-        return await self._call("POST", f"/admin/lab/experiment/{exp_id}/pause")
-
-    async def stop_lab_experiment(self, exp_id: str) -> dict[str, Any]:
-        return await self._call("POST", f"/admin/lab/experiment/{exp_id}/stop")
-
-    async def get_lab_stats(self, experiment_id: str | None = None) -> dict[str, Any]:
-        params = {"experiment_id": experiment_id} if experiment_id else None
-        return await self._call("GET", "/admin/lab/stats", params=params)
-
-    async def reset_lab_stats(self, experiment_id: str | None = None) -> dict[str, Any]:
-        params = {"experiment_id": experiment_id} if experiment_id else None
-        return await self._call("POST", "/admin/lab/stats/reset", params=params)

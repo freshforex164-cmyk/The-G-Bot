@@ -7,6 +7,7 @@ import contextlib
 import io
 import zipfile
 import logging
+import time
 import secrets
 from dataclasses import dataclass
 from datetime import datetime
@@ -30,6 +31,8 @@ from ..auth.ssid import is_well_formed
 from ..runtime import Runtime
 from ..trading.manager import CapacityError, LiveDisabled, ServiceUnavailable, TradingHalted
 from ..trading.models import Decision
+
+from lab_diagnostics import scope as lab_scope, event as lab_event, category as lab_category
 
 log = logging.getLogger("autotrade.api")
 
@@ -283,6 +286,26 @@ def create_app(rt: Runtime, auth: Callable[..., Principal] | None = None, *,
                        allow_origin_regex=r"https://([a-z0-9-]+\.)+pocketoption\.com|chrome-extension://[a-p]{32}",
                        allow_methods=["GET", "POST", "PATCH", "DELETE", "OPTIONS"],
                        allow_headers=["Authorization", "Content-Type"])
+
+    @app.middleware("http")
+    async def lab_diagnostics(request: Request, call_next):
+        if not request.url.path.startswith("/admin/lab/"):
+            return await call_next(request)
+        part = request.url.path.rsplit("/", 1)[-1]
+        action = {"experiment": "save", "stats": "stats"}.get(part, part)
+        with lab_scope(action, request.headers.get("X-Lab-Correlation-ID")) as cid:
+            lab_event("LAB_API_REQUEST_STARTED", stage="backend")
+            try:
+                response = await call_next(request)
+            except Exception as exc:
+                code = lab_category(exc)
+                lab_event("LAB_OPERATION_FAILED", stage="backend", exception_class=type(exc).__name__, error_category=code)
+                response = JSONResponse(status_code=503 if code.startswith("database_") else 500, content={"detail": {"error": code, "message": "Laboratory service operation failed."}})
+            lab_event("LAB_API_RESPONSE_RECEIVED", stage="backend", http_status=response.status_code)
+            if response.status_code >= 400:
+                lab_event("LAB_OPERATION_FAILED", stage="backend_response", http_status=response.status_code, error_category={401: "api_authentication", 403: "authorization", 404: "not_found"}.get(response.status_code, "operation_failure"))
+            response.headers["X-Lab-Correlation-ID"] = cid
+            return response
 
     @app.middleware("http")
     async def no_store(request: Request, call_next):
@@ -668,11 +691,12 @@ def create_app(rt: Runtime, auth: Callable[..., Principal] | None = None, *,
     async def save_lab_experiment(body: dict[str, Any], p: Principal = Depends(full)):
         if not p.is_admin:
             raise HTTPException(403, "admin only")
+        lab_event("LAB_AUTHORIZATION_SUCCESS", stage="backend")
         from ..trading.experiment import ExperimentConfig
         try:
             exp = ExperimentConfig.from_dict(body)
         except Exception as exc:
-            raise HTTPException(422, str(exc)) from None
+            raise HTTPException(422, "Invalid experiment configuration.") from None
         await rt.repo.save_experiment(exp)
         return exp.to_snapshot()
 
@@ -680,6 +704,7 @@ def create_app(rt: Runtime, auth: Callable[..., Principal] | None = None, *,
     async def list_lab_experiments(p: Principal = Depends(full)):
         if not p.is_admin:
             raise HTTPException(403, "admin only")
+        lab_event("LAB_AUTHORIZATION_SUCCESS", stage="backend")
         exps = await rt.repo.list_experiments()
         return [e.to_snapshot() for e in exps]
 
@@ -687,16 +712,17 @@ def create_app(rt: Runtime, auth: Callable[..., Principal] | None = None, *,
     async def start_lab_experiment(exp_id: str, p: Principal = Depends(full)):
         if not p.is_admin:
             raise HTTPException(403, "admin only")
+        lab_event("LAB_AUTHORIZATION_SUCCESS", stage="backend")
         exp = await rt.repo.get_experiment(exp_id)
         if not exp:
             raise HTTPException(404, f"Experiment {exp_id} not found")
         from dataclasses import replace
-        now_mono = rt.clock.monotonic()
-        updated = replace(exp, status="running", started_at=now_mono, stopped_at=None)
+        now_mono = time.monotonic()
+        updated = replace(exp, status="running", started_at=exp.started_at if exp.status == "paused" and exp.started_at is not None else now_mono, stopped_at=None)
         try:
             rt.manager.set_experiment(p.user_id, updated)
         except Exception as exc:
-            raise HTTPException(400, str(exc)) from None
+            raise HTTPException(400, "Experiment requires an active verified Demo account and valid state.") from None
         await rt.repo.save_experiment(updated)
         await rt.repo.audit(p.user_id, "lab_experiment_started", {"experiment_id": exp_id})
         return updated.to_snapshot()
@@ -705,6 +731,7 @@ def create_app(rt: Runtime, auth: Callable[..., Principal] | None = None, *,
     async def pause_lab_experiment(exp_id: str, p: Principal = Depends(full)):
         if not p.is_admin:
             raise HTTPException(403, "admin only")
+        lab_event("LAB_AUTHORIZATION_SUCCESS", stage="backend")
         exp = await rt.repo.get_experiment(exp_id)
         if not exp:
             raise HTTPException(404, f"Experiment {exp_id} not found")
@@ -719,11 +746,12 @@ def create_app(rt: Runtime, auth: Callable[..., Principal] | None = None, *,
     async def stop_lab_experiment(exp_id: str, p: Principal = Depends(full)):
         if not p.is_admin:
             raise HTTPException(403, "admin only")
+        lab_event("LAB_AUTHORIZATION_SUCCESS", stage="backend")
         exp = await rt.repo.get_experiment(exp_id)
         if not exp:
             raise HTTPException(404, f"Experiment {exp_id} not found")
         from dataclasses import replace
-        updated = replace(exp, status="stopped", stopped_at=rt.clock.monotonic())
+        updated = replace(exp, status="stopped", stopped_at=time.monotonic())
         rt.manager.set_experiment(p.user_id, updated)
         await rt.repo.save_experiment(updated)
         await rt.repo.audit(p.user_id, "lab_experiment_stopped", {"experiment_id": exp_id})
@@ -733,6 +761,7 @@ def create_app(rt: Runtime, auth: Callable[..., Principal] | None = None, *,
     async def get_lab_stats(experiment_id: str | None = None, p: Principal = Depends(full)):
         if not p.is_admin:
             raise HTTPException(403, "admin only")
+        lab_event("LAB_AUTHORIZATION_SUCCESS", stage="backend")
         from dataclasses import asdict
         data = await rt.manager.lab_stats(p.user_id, experiment_id=experiment_id)
         return {
@@ -745,6 +774,7 @@ def create_app(rt: Runtime, auth: Callable[..., Principal] | None = None, *,
     async def reset_lab_stats(experiment_id: str | None = None, p: Principal = Depends(full)):
         if not p.is_admin:
             raise HTTPException(403, "admin only")
+        lab_event("LAB_AUTHORIZATION_SUCCESS", stage="backend")
         ts = await rt.manager.reset_lab_stats(p.user_id, experiment_id=experiment_id)
         return {"ok": True, "stats_baseline_at": ts}
 
