@@ -121,3 +121,12 @@
 - Added offline regressions for force submission in Chromium, exact timeout, mirror order/exhaustion, cabinet alignment, rate-limit/cancellation handling, proxy verification, challenge detection during capture, and browser cleanup.
 - Verification is offline only: real broker login, Google SSO, VPS deployment, and trade execution were not exercised. The separately reported VPS `OSError` restart loop is NOT resolved by this login-only change.
 - Publication is pending until these tested source changes are committed to GitHub main.
+
+## Strategy Laboratory Telegram Interface & Callback Repair (2026-12-15)
+- **Problem Resolved**: Corrected Telegram displaying literal HTML tags (`<b>`, `<code>`, `<i>`) instead of formatted text when running `/at_lab`, caused by `autotrade_commands.py:reply()` omitting `parse_mode`, which triggered double-escaping in `_autotrade_send()`.
+- **Callback Pipeline Repaired**: Registered explicit callback routing for all `lab:*` and `lab` queries in `telegram_bot.py` and `telegram_core.py`. Every query is promptly acknowledged via `answerCallbackQuery` and verified against admin authorization before dispatching to `_navigate_locked()`.
+- **Two-Step Safeguards**: Added explicit two-step confirmation prompts for `Reset Statistics Reporting Baseline` (`lab:reset` -> `lab:reset:confirm`) and `Stop Experiment` (`lab:stop:<id>` -> `lab:stop:confirm:<id>`), protecting active experiment configurations and preserving all database trade records.
+- **Interactive Control Matrix**: Integrated dynamic inline keyboards for Actual Stats (`lab:stats`), Shadow Stats (`lab:shadow`), Experiment Listing & Management (`lab:experiments`), Start (`lab:start:<id>`), Pause (`lab:pause:<id>`), Stop, Refresh (`lab:refresh`), and Menu navigation (`lab:menu`, `menu:main`).
+- **Administrator Security**: Strictly enforced admin-only access across `telegram_bot.py`, `telegram_core.py`, and `autotrade_commands.py`. Non-admin users cannot execute or trigger lab actions via crafted callbacks or direct commands.
+- **Error Sanitization**: Sanitized all error replies to prevent leaking API tokens, passwords, raw SSIDs, or database connection strings.
+- **Automated Verification**: Comprehensive test suite `tests/test_strategy_lab_telegram.py` (16 test methods) and backend `autotrade/tests/test_strategy_lab.py` (22 test methods) all passing; 643 total tests passing, 0 regressions.

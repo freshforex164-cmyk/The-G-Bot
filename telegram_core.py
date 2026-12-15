@@ -447,6 +447,15 @@ class TelegramCommandHandler:
                 await self._dispatch(
                     data.removeprefix("signals:"), chat_id, from_menu=True
                 )
+                return
+            if chat_id is not None and (data == "lab" or data.startswith("lab:")):
+                sub = data.split(":", 1)[1] if ":" in data else "menu"
+                is_admin = self._is_admin(sender_id, chat_id) if hasattr(self, "_is_admin") else (sender_id == self.admin_id)
+                if not is_admin:
+                    logger.warning("Unauthorized lab callback %s from %s in %s", data, sender_id, chat_id)
+                    return
+                await self._autotrade_safe("at_lab", chat_id, int(sender_id or 0), sub, True)
+                return
             return
 
         message = update.get("message")
@@ -637,7 +646,7 @@ class TelegramCommandHandler:
         self, chat_id: int, text: str, *, reply_markup: Mapping[str, Any] | None = None,
         parse_mode: str | None = None
     ) -> None:
-        await self.client.send_message(chat_id, text, reply_markup=reply_markup, parse_mode=parse_mode)
+        await self.client.send_message(chat_id, text, reply_markup=reply_markup, parse_mode=parse_mode or "HTML")
 
     async def _autotrade_safe(
         self, command: str, chat_id: int, sender_id: int, args: str, is_admin: bool

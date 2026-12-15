@@ -267,31 +267,61 @@ class TelegramCommandHandler(core.TelegramCommandHandler):
             if chat_id is not None:
                 self._last_incoming_message_id[int(chat_id)] = incoming["message_id"]
         callback = update.get("callback_query")
-        if isinstance(callback, Mapping) and str(callback.get("data", "")).startswith("menu:"):
-            callback_id = callback.get("id")
-            if callback_id is not None:
-                try:
-                    await self.client.answer_callback(str(callback_id))
-                except TelegramSendError as exc:
-                    logger.warning("Callback answer failed (%s).", type(exc).__name__)
-            chat_id = self._update_chat_id(update)
-            if chat_id is None:
+        if isinstance(callback, Mapping):
+            data = str(callback.get("data", ""))
+            if data.startswith("menu:"):
+                callback_id = callback.get("id")
+                if callback_id is not None:
+                    try:
+                        await self.client.answer_callback(str(callback_id))
+                    except TelegramSendError as exc:
+                        logger.warning("Callback answer failed (%s).", type(exc).__name__)
+                chat_id = self._update_chat_id(update)
+                if chat_id is None:
+                    return
+                sender = callback.get("from", {})
+                sender_id = sender.get("id") if isinstance(sender, Mapping) else None
+                message = callback.get("message", {})
+                message_id = message.get("message_id") if isinstance(message, Mapping) else None
+                # Do not let a stale button turn a signal or another message into a menu.
+                known = self.menu_message_ids.get(chat_id)
+                if known is None and isinstance(message_id, int):
+                    self.menu_message_ids[chat_id] = known = message_id   # adopt the menu after a restart
+                if message_id != known:
+                    return
+                task = asyncio.create_task(self._navigate_locked(chat_id, str(callback["data"])[5:], sender_id))
+                self._nav_tasks = getattr(self, "_nav_tasks", set())
+                self._nav_tasks.add(task)
+                task.add_done_callback(self._nav_tasks.discard)
                 return
-            sender = callback.get("from", {})
-            sender_id = sender.get("id") if isinstance(sender, Mapping) else None
-            message = callback.get("message", {})
-            message_id = message.get("message_id") if isinstance(message, Mapping) else None
-            # Do not let a stale button turn a signal or another message into a menu.
-            known = self.menu_message_ids.get(chat_id)
-            if known is None and isinstance(message_id, int):
-                self.menu_message_ids[chat_id] = known = message_id   # adopt the menu after a restart
-            if message_id != known:
+            elif data == "lab" or data.startswith("lab:"):
+                callback_id = callback.get("id")
+                if callback_id is not None:
+                    try:
+                        await self.client.answer_callback(str(callback_id))
+                    except TelegramSendError as exc:
+                        logger.warning("Callback answer failed (%s).", type(exc).__name__)
+                chat_id = self._update_chat_id(update)
+                if chat_id is None:
+                    return
+                sender = callback.get("from", {})
+                sender_id = sender.get("id") if isinstance(sender, Mapping) else None
+                message = callback.get("message", {})
+                message_id = message.get("message_id") if isinstance(message, Mapping) else None
+                known = self.menu_message_ids.get(chat_id)
+                if known is None and isinstance(message_id, int):
+                    self.menu_message_ids[chat_id] = known = message_id
+                if message_id != known:
+                    return
+                if not self._is_admin(sender_id, chat_id):
+                    logger.warning("Unauthorized lab callback %s by sender %s in chat %s", data, sender_id, chat_id)
+                    return
+                sub = data.split(":", 1)[1] if ":" in data else "menu"
+                task = asyncio.create_task(self._navigate_locked(chat_id, f"lab:{sub}", sender_id))
+                self._nav_tasks = getattr(self, "_nav_tasks", set())
+                self._nav_tasks.add(task)
+                task.add_done_callback(self._nav_tasks.discard)
                 return
-            task = asyncio.create_task(self._navigate_locked(chat_id, str(callback["data"])[5:], sender_id))
-            self._nav_tasks = getattr(self, "_nav_tasks", set())
-            self._nav_tasks.add(task)
-            task.add_done_callback(self._nav_tasks.discard)
-            return
         await super()._handle_update(update)
 
     async def _auto_select(self, chat_id):
@@ -356,8 +386,13 @@ class TelegramCommandHandler(core.TelegramCommandHandler):
         # Service replies reuse the menu; independently delivered signal messages are untouched.
         markup = dict(reply_markup) if reply_markup else keyboard()
         rows = list(markup.get("inline_keyboard", []))
-        rows.append([{"text": "Back", "callback_data": "mode:autotrade"},
-                     {"text": "🏠 Main Menu", "callback_data": "menu:main"}])
+        has_nav = any(
+            btn.get("callback_data") in ("menu:main", "mode:autotrade", "lab:menu")
+            for row in rows for btn in row
+        )
+        if not has_nav:
+            rows.append([{"text": "Back", "callback_data": "mode:autotrade"},
+                         {"text": "🏠 Main Menu", "callback_data": "menu:main"}])
         await self._render_menu(chat_id, text if parse_mode == "HTML" else html.escape(text, quote=False),
                                 {"inline_keyboard": rows}, fresh=parse_mode == "HTML")
 

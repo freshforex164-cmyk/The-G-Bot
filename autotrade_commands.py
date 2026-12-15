@@ -39,7 +39,7 @@ AUTOTRADE_ADMIN_COMMANDS = [
     {"command": "at_lab", "description": "Strategy Laboratory & Experiment Manager"},
 ]
 USER_COMMANDS = {c["command"] for c in AUTOTRADE_COMMANDS}
-ADMIN_COMMANDS = {c["command"] for c in AUTOTRADE_ADMIN_COMMANDS}
+ADMIN_COMMANDS = {c["command"] for c in AUTOTRADE_ADMIN_COMMANDS} | {"lab"}
 ALL_COMMANDS = USER_COMMANDS | ADMIN_COMMANDS
 
 # /at_set <name> <value>: friendly name -> (service field, type)
@@ -492,8 +492,26 @@ class AutotradeCommands:
         except AutotradeError as exc:
             logger.warning("Auto-trade stop failed (%s %s).", exc.status, exc.code)
 
-    async def reply(self, chat_id: int, text: str, markup: dict[str, Any] | None = None) -> None:
-        await self._send(chat_id, text, reply_markup=markup)
+    async def reply(self, chat_id: int, text: str, markup: dict[str, Any] | None = None,
+                    parse_mode: str | None = None) -> None:
+        if parse_mode is not None:
+            await self._send(chat_id, text, reply_markup=markup, parse_mode=parse_mode)
+        else:
+            await self._send(chat_id, text, reply_markup=markup)
+
+    def _lab_error_message(self, exc: AutotradeError) -> str:
+        if exc.status == 404:
+            return "❌ <b>Experiment Not Found:</b> The requested experiment ID was not found in the laboratory database."
+        if exc.status == 400 or exc.code == "invalid_settings":
+            msg = exc.message or ""
+            if "demo" in msg.lower():
+                return "❌ <b>Demo Account Required:</b> Experimental trading strictly requires an active, verified Demo account. Switch your account to Demo mode first."
+            return f"❌ <b>Experiment Error:</b> {html.escape(msg or 'Invalid experiment state.')}"
+        if exc.status == 403:
+            return "⛔ <b>Access Denied:</b> Administrator credentials required for this laboratory operation."
+        if exc.status == 0 or "timeout" in str(exc.code).lower():
+            return "⏱️ <b>Service Timeout:</b> Auto-trading backend could not be reached. Please check the service status."
+        return "❌ <b>Laboratory Operation Failed:</b> Could not complete the requested action. Check server logs."
 
     async def login_reply(self, chat_id: int, text: str, markup: dict[str, Any] | None = None) -> None:
         await self._send(chat_id, text, reply_markup=markup, parse_mode="HTML")
@@ -521,6 +539,12 @@ class AutotradeCommands:
             logger.warning("Autotrade %s failed (%s %s).", command, exc.status, exc.code)
             if command == "at_login":
                 await self.login_reply(chat_id, html.escape(error_text(exc), quote=False))
+            elif command in ("at_lab", "lab"):
+                markup = {"inline_keyboard": [
+                    [{"text": "🧪 Lab Menu", "callback_data": "lab:menu"},
+                     {"text": "🏠 Main Menu", "callback_data": "menu:main"}]
+                ]}
+                await self.reply(chat_id, self._lab_error_message(exc), markup=markup, parse_mode="HTML")
             else:
                 await self.reply(chat_id, error_text(exc))
 
@@ -623,11 +647,16 @@ class AutotradeCommands:
             await c.resume(uid)
             await self.reply(chat_id, "Auto-trading resumed.")
         elif command == "at_lab":
-            parts = args.split()
-            sub = parts[0].lower() if parts else "menu"
-            exp_id = parts[1] if len(parts) > 1 else None
+            raw = args.strip()
+            if ":" in raw:
+                tokens = [t.strip() for t in raw.split(":") if t.strip()]
+            else:
+                tokens = raw.split()
+            sub = tokens[0].lower() if tokens else "menu"
+            extra = tokens[1:]
 
             if sub == "stats":
+                exp_id = extra[0] if extra else None
                 data = await c.get_lab_stats(exp_id)
                 actual = data.get("actual", {})
                 exp_info = data.get("experiment")
@@ -641,7 +670,7 @@ class AutotradeCommands:
                     f"<b>Settled:</b> {actual.get('settled_trades', 0)} | <b>Open:</b> {actual.get('open_trades', 0)} | <b>Failed:</b> {actual.get('failed_trades', 0)}",
                     f"<b>Wins:</b> {actual.get('wins', 0)} | <b>Losses:</b> {actual.get('losses', 0)} | <b>Draws:</b> {actual.get('draws', 0)}",
                     f"<b>Win Rate:</b> {actual.get('win_rate') or 0.0:.1f}%",
-                    f"<b>Net P&L:</b> ${actual.get('net_pnl', 0.0):+.2f}",
+                    f"<b>Net P&amp;L:</b> ${actual.get('net_pnl', 0.0):+.2f}",
                     f"<b>Max Drawdown:</b> ${actual.get('max_drawdown', 0.0):.2f}",
                     f"<b>Longest Streaks:</b> 🏆 {actual.get('longest_win_streak', 0)}W | ⚠️ {actual.get('longest_loss_streak', 0)}L",
                     f"<b>Avg Execution Latency:</b> {actual.get('avg_execution_latency_ms', 0.0):.1f} ms",
@@ -664,9 +693,19 @@ class AutotradeCommands:
                     for t_name, b in by_type.items():
                         lines.append(f"  • {t_name.title()}: {b.get('trades', 0)} trades, {b.get('wins', 0)}W-{b.get('losses', 0)}L ({b.get('win_rate') or 0}%), ${b.get('net_profit', 0):+.2f}")
 
-                await self.reply(chat_id, "\n".join(lines))
+                exp_suffix = f":{exp_id}" if exp_id else ""
+                markup = {
+                    "inline_keyboard": [
+                        [{"text": "👁️ Shadow Stats", "callback_data": f"lab:shadow{exp_suffix}"},
+                         {"text": "🔄 Refresh", "callback_data": f"lab:stats{exp_suffix}"}],
+                        [{"text": "🧪 Lab Menu", "callback_data": "lab:menu"},
+                         {"text": "🏠 Main Menu", "callback_data": "menu:main"}]
+                    ]
+                }
+                await self.reply(chat_id, "\n".join(lines), markup=markup, parse_mode="HTML")
 
             elif sub == "shadow":
+                exp_id = extra[0] if extra else None
                 data = await c.get_lab_stats(exp_id)
                 shadow = data.get("shadow", {})
                 lines = [
@@ -681,54 +720,238 @@ class AutotradeCommands:
                     f"<b>Incomplete (Missing Data):</b> {shadow.get('incomplete', 0)}",
                     f"<b>Hypothetical Win Rate:</b> {shadow.get('hypothetical_win_rate') or 0.0:.1f}%",
                 ]
-                await self.reply(chat_id, "\n".join(lines))
+                exp_suffix = f":{exp_id}" if exp_id else ""
+                markup = {
+                    "inline_keyboard": [
+                        [{"text": "📊 Actual Stats", "callback_data": f"lab:stats{exp_suffix}"},
+                         {"text": "🔄 Refresh", "callback_data": f"lab:shadow{exp_suffix}"}],
+                        [{"text": "🧪 Lab Menu", "callback_data": "lab:menu"},
+                         {"text": "🏠 Main Menu", "callback_data": "menu:main"}]
+                    ]
+                }
+                await self.reply(chat_id, "\n".join(lines), markup=markup, parse_mode="HTML")
 
             elif sub == "reset":
-                res = await c.reset_lab_stats(exp_id)
-                ts = res.get("stats_baseline_at", "")
-                await self.reply(chat_id, "🔄 <b>Statistics Baseline Reset</b>\nNew baseline established. Historical trade records preserved in database.")
+                if extra and extra[0].lower() == "confirm":
+                    exp_id = extra[1] if len(extra) > 1 else None
+                    res = await c.reset_lab_stats(exp_id)
+                    ts = res.get("stats_baseline_at", "")
+                    ts_info = f" at <code>{html.escape(ts)}</code>" if ts else ""
+                    text = (
+                        "🔄 <b>Statistics Baseline Reset</b>\n\n"
+                        f"New baseline established{ts_info}.\n"
+                        "• <b>Historical trade records are permanently preserved</b> in the database.\n"
+                        "• Reporting metrics will calculate from this new baseline timestamp forward."
+                    )
+                    exp_suffix = f":{exp_id}" if exp_id else ""
+                    markup = {
+                        "inline_keyboard": [
+                            [{"text": "📊 View Stats", "callback_data": f"lab:stats{exp_suffix}"},
+                             {"text": "🧪 Lab Menu", "callback_data": "lab:menu"}]
+                        ]
+                    }
+                    await self.reply(chat_id, text, markup=markup, parse_mode="HTML")
+                else:
+                    exp_id = extra[0] if extra else None
+                    exp_suffix = f":{exp_id}" if exp_id else ""
+                    text = (
+                        "⚠️ <b>Reset Statistics Reporting Baseline?</b>\n\n"
+                        "This will establish a new baseline timestamp for all Strategy Laboratory performance calculations.\n\n"
+                        "• <b>Historical trade records will NOT be deleted</b> (they remain safely stored in the database).\n"
+                        "• Win rate, trade counts, P&amp;L, and streak counters will reset relative to the new baseline.\n\n"
+                        "Are you sure you want to proceed?"
+                    )
+                    markup = {
+                        "inline_keyboard": [
+                            [{"text": "⚠️ Confirm Reset", "callback_data": f"lab:reset:confirm{exp_suffix}"},
+                             {"text": "❌ Cancel", "callback_data": "lab:menu"}]
+                        ]
+                    }
+                    await self.reply(chat_id, text, markup=markup, parse_mode="HTML")
+
+            elif sub in ("experiments", "exps"):
+                exps = await c.list_lab_experiments()
+                if not exps:
+                    text = (
+                        "🧪 <b>Strategy Laboratory · Experiments</b>\n\n"
+                        "No saved experiments found in the laboratory.\n\n"
+                        "<i>Note: Experiments can be created via the backend API or run with:</i>\n"
+                        "<code>/at_lab start &lt;experiment_id&gt;</code>"
+                    )
+                    markup = {
+                        "inline_keyboard": [
+                            [{"text": "🔄 Refresh", "callback_data": "lab:experiments"},
+                             {"text": "🧪 Lab Menu", "callback_data": "lab:menu"}]
+                        ]
+                    }
+                else:
+                    lines = ["🧪 <b>Strategy Laboratory · Experiments</b>\n"]
+                    btn_rows = []
+                    for e in exps:
+                        eid = e.get("id", "")
+                        ename = e.get("name", eid)
+                        status = e.get("status", "stopped")
+                        badge = "🟢" if status == "running" else ("🟡" if status == "paused" else "⚪")
+                        lines.append(f"{badge} <b>{html.escape(ename)}</b> (<code>{html.escape(eid)}</code>)")
+                        lines.append(f"   Mode: {e.get('mode', 'normal')} | Type: {e.get('trading_type', 'fixed')} | Status: {status}")
+                        if status == "running":
+                            btn_rows.append([
+                                {"text": f"⏸️ Pause {eid[:12]}", "callback_data": f"lab:pause:{eid}"},
+                                {"text": f"⏹️ Stop {eid[:12]}", "callback_data": f"lab:stop:{eid}"}
+                            ])
+                        elif status == "paused":
+                            btn_rows.append([
+                                {"text": f"▶️ Resume {eid[:12]}", "callback_data": f"lab:start:{eid}"},
+                                {"text": f"⏹️ Stop {eid[:12]}", "callback_data": f"lab:stop:{eid}"}
+                            ])
+                        else:
+                            btn_rows.append([
+                                {"text": f"▶️ Start {eid[:12]}", "callback_data": f"lab:start:{eid}"}
+                            ])
+                    btn_rows.append([
+                        {"text": "🔄 Refresh", "callback_data": "lab:experiments"},
+                        {"text": "🧪 Lab Menu", "callback_data": "lab:menu"}
+                    ])
+                    markup = {"inline_keyboard": btn_rows}
+                    text = "\n".join(lines)
+                await self.reply(chat_id, text, markup=markup, parse_mode="HTML")
 
             elif sub == "start":
+                exp_id = extra[0] if extra else None
                 if not exp_id:
-                    await self.reply(chat_id, "Usage: <code>/at_lab start &lt;experiment_id&gt;</code>\nNote: Experimental trading requires a verified Demo account.")
+                    text = (
+                        "⚠️ <b>Experiment ID Required</b>\n\n"
+                        "Usage: <code>/at_lab start &lt;experiment_id&gt;</code>\n\n"
+                        "<i>Note: Experimental trading strictly requires an active, verified Demo account.</i>"
+                    )
+                    markup = {
+                        "inline_keyboard": [
+                            [{"text": "🧪 View Experiments", "callback_data": "lab:experiments"},
+                             {"text": "🧪 Lab Menu", "callback_data": "lab:menu"}]
+                        ]
+                    }
+                    await self.reply(chat_id, text, markup=markup, parse_mode="HTML")
                     return
                 res = await c.start_lab_experiment(exp_id)
-                await self.reply(chat_id, f"▶️ <b>Experiment Started:</b> <code>{html.escape(res.get('name', exp_id))}</code>\nMode: {res.get('mode')}\nType: {res.get('trading_type')}\nExpiry: {res.get('expiry_seconds')}s\nShadow: {res.get('shadow_enabled')}")
+                text = (
+                    f"▶️ <b>Experiment Started:</b> <code>{html.escape(res.get('name', exp_id))}</code>\n\n"
+                    f"<b>Experiment ID:</b> <code>{html.escape(exp_id)}</code>\n"
+                    f"<b>Execution Mode:</b> {str(res.get('mode', 'normal')).upper()}\n"
+                    f"<b>Trading Type:</b> {str(res.get('trading_type', 'fixed')).title()}\n"
+                    f"<b>Verified Expiry:</b> {res.get('expiry_seconds', 60)}s\n"
+                    f"<b>Shadow Tracking:</b> {'Enabled' if res.get('shadow_enabled') else 'Disabled'}\n"
+                    f"<b>Status:</b> 🟢 Running (Demo-only)"
+                )
+                markup = {
+                    "inline_keyboard": [
+                        [{"text": "⏸️ Pause", "callback_data": f"lab:pause:{exp_id}"},
+                         {"text": "⏹️ Stop", "callback_data": f"lab:stop:{exp_id}"}],
+                        [{"text": "📊 Stats", "callback_data": f"lab:stats:{exp_id}"},
+                         {"text": "🧪 Lab Menu", "callback_data": "lab:menu"}]
+                    ]
+                }
+                await self.reply(chat_id, text, markup=markup, parse_mode="HTML")
 
             elif sub == "pause":
+                exp_id = extra[0] if extra else None
                 if not exp_id:
-                    await self.reply(chat_id, "Usage: <code>/at_lab pause &lt;experiment_id&gt;</code>")
+                    text = (
+                        "⚠️ <b>Experiment ID Required</b>\n\n"
+                        "Usage: <code>/at_lab pause &lt;experiment_id&gt;</code>"
+                    )
+                    markup = {
+                        "inline_keyboard": [
+                            [{"text": "🧪 View Experiments", "callback_data": "lab:experiments"},
+                             {"text": "🧪 Lab Menu", "callback_data": "lab:menu"}]
+                        ]
+                    }
+                    await self.reply(chat_id, text, markup=markup, parse_mode="HTML")
                     return
                 res = await c.pause_lab_experiment(exp_id)
-                await self.reply(chat_id, f"⏸️ <b>Experiment Paused:</b> <code>{html.escape(exp_id)}</code>")
+                text = (
+                    f"⏸️ <b>Experiment Paused:</b> <code>{html.escape(exp_id)}</code>\n\n"
+                    "Experimental trading rules are temporarily suspended. "
+                    "Any currently open broker positions will settle normally."
+                )
+                markup = {
+                    "inline_keyboard": [
+                        [{"text": "▶️ Resume", "callback_data": f"lab:start:{exp_id}"},
+                         {"text": "⏹️ Stop", "callback_data": f"lab:stop:{exp_id}"}],
+                        [{"text": "🧪 Lab Menu", "callback_data": "lab:menu"}]
+                    ]
+                }
+                await self.reply(chat_id, text, markup=markup, parse_mode="HTML")
 
             elif sub == "stop":
-                if not exp_id:
-                    await self.reply(chat_id, "Usage: <code>/at_lab stop &lt;experiment_id&gt;</code>")
-                    return
-                res = await c.stop_lab_experiment(exp_id)
-                await self.reply(chat_id, f"⏹️ <b>Experiment Stopped:</b> <code>{html.escape(exp_id)}</code>")
+                if extra and extra[0].lower() == "confirm":
+                    exp_id = extra[1] if len(extra) > 1 else None
+                    if not exp_id:
+                        await self.reply(chat_id, "Usage: <code>/at_lab stop &lt;experiment_id&gt;</code>", parse_mode="HTML")
+                        return
+                    res = await c.stop_lab_experiment(exp_id)
+                    text = (
+                        f"⏹️ <b>Experiment Stopped:</b> <code>{html.escape(exp_id)}</code>\n\n"
+                        "Experimental trading deactivated. The trading worker has been returned to standard baseline settings."
+                    )
+                    markup = {
+                        "inline_keyboard": [
+                            [{"text": "📊 View Stats", "callback_data": f"lab:stats:{exp_id}"},
+                             {"text": "🧪 Lab Menu", "callback_data": "lab:menu"}]
+                        ]
+                    }
+                    await self.reply(chat_id, text, markup=markup, parse_mode="HTML")
+                else:
+                    exp_id = extra[0] if extra else None
+                    if not exp_id:
+                        text = (
+                            "⚠️ <b>Experiment ID Required</b>\n\n"
+                            "Usage: <code>/at_lab stop &lt;experiment_id&gt;</code>"
+                        )
+                        markup = {
+                            "inline_keyboard": [
+                                [{"text": "🧪 View Experiments", "callback_data": "lab:experiments"},
+                                 {"text": "🧪 Lab Menu", "callback_data": "lab:menu"}]
+                            ]
+                        }
+                        await self.reply(chat_id, text, markup=markup, parse_mode="HTML")
+                        return
+                    text = (
+                        f"⚠️ <b>Stop Experiment:</b> <code>{html.escape(exp_id)}</code>?\n\n"
+                        "Stopping will immediately deactivate experimental trading and revert your worker to baseline settings.\n\n"
+                        "Are you sure you want to stop this experiment?"
+                    )
+                    markup = {
+                        "inline_keyboard": [
+                            [{"text": "⏹️ Confirm Stop", "callback_data": f"lab:stop:confirm:{exp_id}"},
+                             {"text": "❌ Cancel", "callback_data": "lab:menu"}]
+                        ]
+                    }
+                    await self.reply(chat_id, text, markup=markup, parse_mode="HTML")
 
             else:
                 text = (
-                    "🧪 <b>Strategy Laboratory & Experiment Manager</b>\n\n"
-                    "Commands:\n"
-                    "• <code>/at_lab stats [id]</code> — Actual trade statistics & breakdown\n"
+                    "🧪 <b>Strategy Laboratory &amp; Experiment Manager</b>\n\n"
+                    "Advanced execution regimes, reverse &amp; shadow modes, and experimental analysis.\n\n"
+                    "<b>Commands:</b>\n"
+                    "• <code>/at_lab stats [id]</code> — Actual trade statistics &amp; breakdown\n"
                     "• <code>/at_lab shadow [id]</code> — Shadow hypothetical tracking stats\n"
                     "• <code>/at_lab reset [id]</code> — Reset statistics reporting baseline\n"
+                    "• <code>/at_lab experiments</code> — View and manage saved experiments\n"
                     "• <code>/at_lab start &lt;id&gt;</code> — Start experiment (Demo-only)\n"
                     "• <code>/at_lab pause &lt;id&gt;</code> — Pause active experiment\n"
                     "• <code>/at_lab stop &lt;id&gt;</code> — Stop active experiment\n"
                 )
                 markup = {
                     "inline_keyboard": [
-                        [{"text": "📊 Actual Stats", "callback_data": "lab:stats"}, {"text": "👁️ Shadow Stats", "callback_data": "lab:shadow"}],
-                        [{"text": "🔄 Reset Stats Baseline", "callback_data": "lab:reset"}],
-                        [{"text": "🔙 Back", "callback_data": "menu:main"}]
+                        [{"text": "📊 Actual Stats", "callback_data": "lab:stats"},
+                         {"text": "👁️ Shadow Stats", "callback_data": "lab:shadow"}],
+                        [{"text": "🧪 Experiments", "callback_data": "lab:experiments"},
+                         {"text": "🔄 Reset Stats", "callback_data": "lab:reset"}],
+                        [{"text": "🔄 Refresh", "callback_data": "lab:refresh"},
+                         {"text": "🔙 Back", "callback_data": "menu:main"}]
                     ]
                 }
-                await self.reply(chat_id, text, markup=markup)
-
+                await self.reply(chat_id, text, markup=markup, parse_mode="HTML")
 
     async def _set(self, chat_id: int, uid: int, args: str) -> None:
         parts = args.split()
