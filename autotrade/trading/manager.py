@@ -17,6 +17,10 @@ from .models import DEMO, LIVE, MARTINGALE, MARTINGALE_MIN_BALANCE, OPTIONAL_LIM
 from .risk import RiskManager
 from .strategy import STRATEGIES
 from .worker import UserWorker, WorkerStatus
+from .experiment import ExperimentConfig, ExperimentState
+from .statistics import calculate_actual_statistics, calculate_shadow_statistics
+from datetime import datetime, timezone
+from dataclasses import replace
 
 log = logging.getLogger("autotrade.manager")
 
@@ -372,6 +376,40 @@ class TradingManager:
                 log.warning("could not resume user %s: %s", user_id, type(exc).__name__)
                 await self._mark_stopped(user_id)
         return n
+
+    def set_experiment(self, user_id: str, exp: ExperimentConfig | None) -> None:
+        worker = self._workers.get(user_id)
+        if worker is not None:
+            worker.set_experiment(exp)
+
+    def get_experiment(self, user_id: str) -> ExperimentConfig | None:
+        worker = self._workers.get(user_id)
+        return worker.get_experiment() if worker is not None else None
+
+    async def lab_stats(self, user_id: str, experiment_id: str | None = None) -> dict[str, Any]:
+        worker = self._workers.get(user_id)
+        exp = worker.get_experiment() if worker is not None else None
+        baseline = None
+        if exp and exp.stats_baseline_at:
+            baseline = datetime.fromtimestamp(exp.stats_baseline_at, tz=timezone.utc)
+        trades = await self.repo.get_all_trades_for_stats(user_id, since=baseline, experiment_id=experiment_id)
+        shadow_trades = await self.repo.list_shadow_trades(user_id, experiment_id=experiment_id, since=baseline)
+        actual_stats = calculate_actual_statistics(trades, baseline_time=baseline, experiment_id=experiment_id)
+        shadow_stats = calculate_shadow_statistics(shadow_trades, baseline_time=baseline, experiment_id=experiment_id)
+        return {
+            "actual": actual_stats,
+            "shadow": shadow_stats,
+            "experiment": exp.to_snapshot() if exp else None,
+        }
+
+    async def reset_lab_stats(self, user_id: str, experiment_id: str | None = None) -> float:
+        worker = self._workers.get(user_id)
+        now_ts = self._clock.utcnow().timestamp()
+        if worker is not None and worker.experiment:
+            updated = replace(worker.experiment, stats_baseline_at=now_ts)
+            worker.set_experiment(updated)
+            await self.repo.save_experiment(updated)
+        return now_ts
 
     async def shutdown(self) -> None:
         for t in self._tasks.values():

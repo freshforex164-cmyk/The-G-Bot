@@ -663,4 +663,89 @@ def create_app(rt: Runtime, auth: Callable[..., Principal] | None = None, *,
         await rt.repo.audit(p.user_id, "operator_resume", {})
         return Response(status_code=204)
 
+    # Strategy Laboratory endpoints --------------------------------------------------------
+    @app.post("/admin/lab/experiment")
+    async def save_lab_experiment(body: dict[str, Any], p: Principal = Depends(full)):
+        if not p.is_admin:
+            raise HTTPException(403, "admin only")
+        from ..trading.experiment import ExperimentConfig
+        try:
+            exp = ExperimentConfig.from_dict(body)
+        except Exception as exc:
+            raise HTTPException(422, str(exc)) from None
+        await rt.repo.save_experiment(exp)
+        return exp.to_snapshot()
+
+    @app.get("/admin/lab/experiments")
+    async def list_lab_experiments(p: Principal = Depends(full)):
+        if not p.is_admin:
+            raise HTTPException(403, "admin only")
+        exps = await rt.repo.list_experiments()
+        return [e.to_snapshot() for e in exps]
+
+    @app.post("/admin/lab/experiment/{exp_id}/start")
+    async def start_lab_experiment(exp_id: str, p: Principal = Depends(full)):
+        if not p.is_admin:
+            raise HTTPException(403, "admin only")
+        exp = await rt.repo.get_experiment(exp_id)
+        if not exp:
+            raise HTTPException(404, f"Experiment {exp_id} not found")
+        from dataclasses import replace
+        now_mono = rt.clock.monotonic()
+        updated = replace(exp, status="running", started_at=now_mono, stopped_at=None)
+        try:
+            rt.manager.set_experiment(p.user_id, updated)
+        except Exception as exc:
+            raise HTTPException(400, str(exc)) from None
+        await rt.repo.save_experiment(updated)
+        await rt.repo.audit(p.user_id, "lab_experiment_started", {"experiment_id": exp_id})
+        return updated.to_snapshot()
+
+    @app.post("/admin/lab/experiment/{exp_id}/pause")
+    async def pause_lab_experiment(exp_id: str, p: Principal = Depends(full)):
+        if not p.is_admin:
+            raise HTTPException(403, "admin only")
+        exp = await rt.repo.get_experiment(exp_id)
+        if not exp:
+            raise HTTPException(404, f"Experiment {exp_id} not found")
+        from dataclasses import replace
+        updated = replace(exp, status="paused")
+        rt.manager.set_experiment(p.user_id, updated)
+        await rt.repo.save_experiment(updated)
+        await rt.repo.audit(p.user_id, "lab_experiment_paused", {"experiment_id": exp_id})
+        return updated.to_snapshot()
+
+    @app.post("/admin/lab/experiment/{exp_id}/stop")
+    async def stop_lab_experiment(exp_id: str, p: Principal = Depends(full)):
+        if not p.is_admin:
+            raise HTTPException(403, "admin only")
+        exp = await rt.repo.get_experiment(exp_id)
+        if not exp:
+            raise HTTPException(404, f"Experiment {exp_id} not found")
+        from dataclasses import replace
+        updated = replace(exp, status="stopped", stopped_at=rt.clock.monotonic())
+        rt.manager.set_experiment(p.user_id, updated)
+        await rt.repo.save_experiment(updated)
+        await rt.repo.audit(p.user_id, "lab_experiment_stopped", {"experiment_id": exp_id})
+        return updated.to_snapshot()
+
+    @app.get("/admin/lab/stats")
+    async def get_lab_stats(experiment_id: str | None = None, p: Principal = Depends(full)):
+        if not p.is_admin:
+            raise HTTPException(403, "admin only")
+        from dataclasses import asdict
+        data = await rt.manager.lab_stats(p.user_id, experiment_id=experiment_id)
+        return {
+            "actual": asdict(data["actual"]),
+            "shadow": asdict(data["shadow"]),
+            "experiment": data["experiment"],
+        }
+
+    @app.post("/admin/lab/stats/reset")
+    async def reset_lab_stats(experiment_id: str | None = None, p: Principal = Depends(full)):
+        if not p.is_admin:
+            raise HTTPException(403, "admin only")
+        ts = await rt.manager.reset_lab_stats(p.user_id, experiment_id=experiment_id)
+        return {"ok": True, "stats_baseline_at": ts}
+
     return app

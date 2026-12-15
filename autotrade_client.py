@@ -346,3 +346,26 @@ class AutotradeRoster:
             starting = {uid for uid, t in self._added_at.items() if now - t < STARTING_GRACE_SECONDS}
             self._ids, self._fetched_at = set(ids) | (self._ids & starting), now
             return True
+
+    async def save_lab_experiment(self, exp_data: dict[str, Any]) -> dict[str, Any]:
+        return await self._call("POST", "/admin/lab/experiment", json=exp_data)
+
+    async def list_lab_experiments(self) -> list[dict[str, Any]]:
+        return await self._call("GET", "/admin/lab/experiments")
+
+    async def start_lab_experiment(self, exp_id: str) -> dict[str, Any]:
+        return await self._call("POST", f"/admin/lab/experiment/{exp_id}/start")
+
+    async def pause_lab_experiment(self, exp_id: str) -> dict[str, Any]:
+        return await self._call("POST", f"/admin/lab/experiment/{exp_id}/pause")
+
+    async def stop_lab_experiment(self, exp_id: str) -> dict[str, Any]:
+        return await self._call("POST", f"/admin/lab/experiment/{exp_id}/stop")
+
+    async def get_lab_stats(self, experiment_id: str | None = None) -> dict[str, Any]:
+        params = {"experiment_id": experiment_id} if experiment_id else None
+        return await self._call("GET", "/admin/lab/stats", params=params)
+
+    async def reset_lab_stats(self, experiment_id: str | None = None) -> dict[str, Any]:
+        params = {"experiment_id": experiment_id} if experiment_id else None
+        return await self._call("POST", "/admin/lab/stats/reset", params=params)

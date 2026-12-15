@@ -8,6 +8,8 @@ from datetime import datetime, timedelta
 from typing import Any, Protocol
 
 from ..trading.models import TradeRecord, TradingSettings
+from ..trading.shadow import ShadowRecord
+from ..trading.experiment import ExperimentConfig
 
 
 @dataclass
@@ -62,6 +64,14 @@ class Repository(Protocol):
     async def save_balance(self, row: BalanceRow) -> None: ...
     async def get_balances(self, user_id: str) -> dict[str, BalanceRow]: ...
     async def audit(self, user_id: str | None, event: str, detail: dict[str, Any]) -> None: ...
+    # Strategy Lab & Shadow records
+    async def insert_shadow_trade(self, record: ShadowRecord) -> None: ...
+    async def update_shadow_trade(self, record_id: str, **changes: Any) -> None: ...
+    async def list_shadow_trades(self, user_id: str, experiment_id: str | None = None, since: datetime | None = None) -> list[ShadowRecord]: ...
+    async def save_experiment(self, exp: ExperimentConfig) -> None: ...
+    async def get_experiment(self, experiment_id: str) -> ExperimentConfig | None: ...
+    async def list_experiments(self) -> list[ExperimentConfig]: ...
+    async def get_all_trades_for_stats(self, user_id: str, since: datetime | None = None, experiment_id: str | None = None) -> list[TradeRecord]: ...
 
 
 def summarize(trades: list[TradeRecord]) -> dict[str, Any]:
@@ -92,6 +102,8 @@ class InMemoryRepository:
         self.states: dict[str, BotState] = {}
         self.balances: dict[tuple[str, str], BalanceRow] = {}
         self.audit_log: list[tuple[str | None, str, dict[str, Any]]] = []
+        self.shadow_records: list[ShadowRecord] = []
+        self.experiments: dict[str, ExperimentConfig] = {}
 
     async def upsert_credential(self, row: CredentialRow) -> None:
         self.credentials[(row.user_id, row.kind)] = copy.deepcopy(row)
@@ -167,3 +179,40 @@ class InMemoryRepository:
 
     async def audit(self, user_id, event, detail) -> None:
         self.audit_log.append((user_id, event, detail))
+
+    # Strategy Lab & Shadow records
+    async def insert_shadow_trade(self, record: ShadowRecord) -> None:
+        self.shadow_records.append(copy.deepcopy(record))
+
+    async def update_shadow_trade(self, record_id: str, **changes: Any) -> None:
+        for r in self.shadow_records:
+            if r.id == record_id:
+                for k, v in changes.items():
+                    setattr(r, k, v)
+
+    async def list_shadow_trades(self, user_id: str, experiment_id: str | None = None, since: datetime | None = None) -> list[ShadowRecord]:
+        rows = [
+            copy.deepcopy(r) for r in self.shadow_records
+            if r.user_id == user_id
+            and (experiment_id is None or r.experiment_id == experiment_id)
+            and (since is None or r.entry_timestamp >= since)
+        ]
+        return rows
+
+    async def save_experiment(self, exp: ExperimentConfig) -> None:
+        self.experiments[exp.id] = copy.deepcopy(exp)
+
+    async def get_experiment(self, experiment_id: str) -> ExperimentConfig | None:
+        return copy.deepcopy(self.experiments.get(experiment_id))
+
+    async def list_experiments(self) -> list[ExperimentConfig]:
+        return [copy.deepcopy(exp) for exp in self.experiments.values()]
+
+    async def get_all_trades_for_stats(self, user_id: str, since: datetime | None = None, experiment_id: str | None = None) -> list[TradeRecord]:
+        rows = [
+            copy.deepcopy(t) for t in self.trades
+            if t.user_id == user_id
+            and (since is None or (t.opened_at and t.opened_at >= since))
+            and (experiment_id is None or t.meta.get("experiment_id") == experiment_id)
+        ]
+        return rows

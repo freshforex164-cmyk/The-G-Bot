@@ -1,3 +1,14 @@
+## 2026-12-15 Strategy Laboratory & Experimental Trading Framework (Parts A-J)
+- Normal, Reverse, and Shadow modes implemented with strict execution isolation.
+- Reverse mode: BUY executes as PUT, SELL executes as CALL; direction consistency maintained across entire Martingale sequence (Step 0, 1, 2).
+- Shadow tracking: records hypothetical opposite outcomes with zero broker orders and zero financial P&L/balance impact.
+- Configurable verified expiries (5, 15, 30, 60, 120, 180, 300s); validated before placement and preserved across Martingale recovery.
+- Administrator-only Strategy Laboratory with immutable experiment configuration snapshots and SHA-256 config hashes.
+- Demo-only enforcement using verified broker account identity; atomic in-memory limits (max trades, max demo loss, max consecutive losses, max duration).
+- Advanced Telegram statistics interface with multi-dimensional breakdowns and timestamp-based baseline reset.
+- Asset rotation guards: Martingale recovery sequences protected from asset rotation during active recovery.
+- Automated tests: 627 passed across root and autotrade suites, 4 skipped (live broker/Postgres), 46 subtests passed.
+
 
 ## 2026-12-15 Execution Pipeline & Deduplication Hardening (Reference Checkpoint 239d0c6)
 - Pre-close forming candle evaluation deduplication separated from completed candle deduplication state.

@@ -36,6 +36,7 @@ AUTOTRADE_COMMANDS = [
 AUTOTRADE_ADMIN_COMMANDS = [
     {"command": "at_halt", "description": "Stop new auto-trades for everyone"},
     {"command": "at_resume", "description": "Allow auto-trades again"},
+    {"command": "at_lab", "description": "Strategy Laboratory & Experiment Manager"},
 ]
 USER_COMMANDS = {c["command"] for c in AUTOTRADE_COMMANDS}
 ADMIN_COMMANDS = {c["command"] for c in AUTOTRADE_ADMIN_COMMANDS}
@@ -504,6 +505,8 @@ class AutotradeCommands:
                      *, is_admin: bool = False) -> None:
         if command == ("at_" + "ssid"):
             command = "at_session"
+        if command in ("lab", "at_lab"):
+            command = "at_lab"
         if command in ADMIN_COMMANDS and not is_admin:
             return                                  # same as other admin commands: silent
         if self.client is None:
@@ -619,6 +622,113 @@ class AutotradeCommands:
         elif command == "at_resume":
             await c.resume(uid)
             await self.reply(chat_id, "Auto-trading resumed.")
+        elif command == "at_lab":
+            parts = args.split()
+            sub = parts[0].lower() if parts else "menu"
+            exp_id = parts[1] if len(parts) > 1 else None
+
+            if sub == "stats":
+                data = await c.get_lab_stats(exp_id)
+                actual = data.get("actual", {})
+                exp_info = data.get("experiment")
+                title = "🧪 <b>Strategy Laboratory · Statistics</b>"
+                if exp_info:
+                    title += f" (Exp: <code>{html.escape(exp_info.get('name', exp_info.get('id', '')))}</code>)"
+                lines = [
+                    title,
+                    "",
+                    f"<b>Total Actual Trades:</b> {actual.get('total_trades', 0)}",
+                    f"<b>Settled:</b> {actual.get('settled_trades', 0)} | <b>Open:</b> {actual.get('open_trades', 0)} | <b>Failed:</b> {actual.get('failed_trades', 0)}",
+                    f"<b>Wins:</b> {actual.get('wins', 0)} | <b>Losses:</b> {actual.get('losses', 0)} | <b>Draws:</b> {actual.get('draws', 0)}",
+                    f"<b>Win Rate:</b> {actual.get('win_rate') or 0.0:.1f}%",
+                    f"<b>Net P&L:</b> ${actual.get('net_pnl', 0.0):+.2f}",
+                    f"<b>Max Drawdown:</b> ${actual.get('max_drawdown', 0.0):.2f}",
+                    f"<b>Longest Streaks:</b> 🏆 {actual.get('longest_win_streak', 0)}W | ⚠️ {actual.get('longest_loss_streak', 0)}L",
+                    f"<b>Avg Execution Latency:</b> {actual.get('avg_execution_latency_ms', 0.0):.1f} ms",
+                ]
+                timing = actual.get("timing")
+                if timing and isinstance(timing, dict) and timing.get("count", 0) > 0:
+                    lines.append(f"<b>Latency Breakdown:</b> Risk {timing.get('avg_risk_latency_ms', 0.0):.1f}ms | Order {timing.get('avg_order_latency_ms', 0.0):.1f}ms")
+
+                by_mode = actual.get("by_mode", {})
+                if by_mode:
+                    lines.append("")
+                    lines.append("<b>By Execution Mode:</b>")
+                    for m_name, b in by_mode.items():
+                        lines.append(f"  • {m_name.upper()}: {b.get('trades', 0)} trades, {b.get('wins', 0)}W-{b.get('losses', 0)}L ({b.get('win_rate') or 0}%), ${b.get('net_profit', 0):+.2f}")
+
+                by_type = actual.get("by_trading_type", {})
+                if by_type:
+                    lines.append("")
+                    lines.append("<b>By Trading Type:</b>")
+                    for t_name, b in by_type.items():
+                        lines.append(f"  • {t_name.title()}: {b.get('trades', 0)} trades, {b.get('wins', 0)}W-{b.get('losses', 0)}L ({b.get('win_rate') or 0}%), ${b.get('net_profit', 0):+.2f}")
+
+                await self.reply(chat_id, "\n".join(lines))
+
+            elif sub == "shadow":
+                data = await c.get_lab_stats(exp_id)
+                shadow = data.get("shadow", {})
+                lines = [
+                    "👁️ <b>Strategy Laboratory · Shadow Tracking</b>",
+                    "<i>Hypothetical opposite trades (zero broker orders, zero balance impact)</i>",
+                    "",
+                    f"<b>Total Shadow Records:</b> {shadow.get('total_records', 0)}",
+                    f"<b>Settled:</b> {shadow.get('settled_records', 0)}",
+                    f"<b>Hypothetical Wins:</b> {shadow.get('wins', 0)}",
+                    f"<b>Hypothetical Losses:</b> {shadow.get('losses', 0)}",
+                    f"<b>Draws:</b> {shadow.get('draws', 0)}",
+                    f"<b>Incomplete (Missing Data):</b> {shadow.get('incomplete', 0)}",
+                    f"<b>Hypothetical Win Rate:</b> {shadow.get('hypothetical_win_rate') or 0.0:.1f}%",
+                ]
+                await self.reply(chat_id, "\n".join(lines))
+
+            elif sub == "reset":
+                res = await c.reset_lab_stats(exp_id)
+                ts = res.get("stats_baseline_at", "")
+                await self.reply(chat_id, "🔄 <b>Statistics Baseline Reset</b>\nNew baseline established. Historical trade records preserved in database.")
+
+            elif sub == "start":
+                if not exp_id:
+                    await self.reply(chat_id, "Usage: <code>/at_lab start &lt;experiment_id&gt;</code>\nNote: Experimental trading requires a verified Demo account.")
+                    return
+                res = await c.start_lab_experiment(exp_id)
+                await self.reply(chat_id, f"▶️ <b>Experiment Started:</b> <code>{html.escape(res.get('name', exp_id))}</code>\nMode: {res.get('mode')}\nType: {res.get('trading_type')}\nExpiry: {res.get('expiry_seconds')}s\nShadow: {res.get('shadow_enabled')}")
+
+            elif sub == "pause":
+                if not exp_id:
+                    await self.reply(chat_id, "Usage: <code>/at_lab pause &lt;experiment_id&gt;</code>")
+                    return
+                res = await c.pause_lab_experiment(exp_id)
+                await self.reply(chat_id, f"⏸️ <b>Experiment Paused:</b> <code>{html.escape(exp_id)}</code>")
+
+            elif sub == "stop":
+                if not exp_id:
+                    await self.reply(chat_id, "Usage: <code>/at_lab stop &lt;experiment_id&gt;</code>")
+                    return
+                res = await c.stop_lab_experiment(exp_id)
+                await self.reply(chat_id, f"⏹️ <b>Experiment Stopped:</b> <code>{html.escape(exp_id)}</code>")
+
+            else:
+                text = (
+                    "🧪 <b>Strategy Laboratory & Experiment Manager</b>\n\n"
+                    "Commands:\n"
+                    "• <code>/at_lab stats [id]</code> — Actual trade statistics & breakdown\n"
+                    "• <code>/at_lab shadow [id]</code> — Shadow hypothetical tracking stats\n"
+                    "• <code>/at_lab reset [id]</code> — Reset statistics reporting baseline\n"
+                    "• <code>/at_lab start &lt;id&gt;</code> — Start experiment (Demo-only)\n"
+                    "• <code>/at_lab pause &lt;id&gt;</code> — Pause active experiment\n"
+                    "• <code>/at_lab stop &lt;id&gt;</code> — Stop active experiment\n"
+                )
+                markup = {
+                    "inline_keyboard": [
+                        [{"text": "📊 Actual Stats", "callback_data": "lab:stats"}, {"text": "👁️ Shadow Stats", "callback_data": "lab:shadow"}],
+                        [{"text": "🔄 Reset Stats Baseline", "callback_data": "lab:reset"}],
+                        [{"text": "🔙 Back", "callback_data": "menu:main"}]
+                    ]
+                }
+                await self.reply(chat_id, text, markup=markup)
+
 
     async def _set(self, chat_id: int, uid: int, args: str) -> None:
         parts = args.split()

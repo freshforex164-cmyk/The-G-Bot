@@ -1,3 +1,15 @@
+## Strategy Laboratory & Experimental Trading Framework
+- [x] Part A: Normal, Reverse, and Shadow execution modes with direction preservation and Martingale sequence consistency.
+- [x] Part B: Configurable verified trade expiry durations (5, 15, 30, 60, 120, 180, 300s) independent of 1m candle analysis.
+- [x] Part C: Administrator-only Experiment Manager with immutable config snapshot/hash and atomic Demo-only safety guards.
+- [x] Part D: Async hypothetical Shadow tracking with complete isolation from actual P&L and balances.
+- [x] Part E: Advanced statistics reporting with multi-dimensional breakdowns and baseline timestamp reset.
+- [x] Part F: Unified asset rotation consistency with Martingale recovery sequence protection.
+- [x] Part G: Zero-latency in-memory execution path caching and concurrency locks preserved.
+- [x] Part H: Administrator Telegram commands (/at_lab) and interactive inline menu UX.
+- [x] Part I: Comprehensive automated test suite (test_strategy_lab.py) covering all 28 areas.
+- [ ] Live VPS/Telegram/broker validation: NOT RUN (requires operator deployment and broker access).
+
 # Requested stages
 - [x] Stage 1: Trend filter corrected; 493 tests passed, four database tests skipped; published main 20c313b.
 - [x] Stage 2: Bundled robot welcome image; multipart upload, start/main menu restoration, and text fallback verified; 495 tests passed, four database tests skipped.

@@ -28,7 +28,7 @@ PUBLIC_COMMANDS = [
     {"command": "start", "description": "Open G-Bot"},
     {"command": "stop", "description": "Stop receiving signals"},
 ]
-ADMIN_ONLY_COMMANDS = core.ADMIN_ONLY_COMMANDS | {"at_halt", "at_resume"}
+ADMIN_ONLY_COMMANDS = core.ADMIN_ONLY_COMMANDS | {"at_halt", "at_resume", "at_lab"}
 ADMIN_COMMANDS = PUBLIC_COMMANDS + core.ADMIN_COMMANDS[len(core.PUBLIC_COMMANDS):] + AUTOTRADE_ADMIN_COMMANDS
 WELCOME_TEXT = "<b>G-Bot · Goodness AI Trader</b>\nClosed 1-minute price-action signals. Choose your next action."
 logger = logging.getLogger("gbot.navigation")
@@ -336,6 +336,9 @@ class TelegramCommandHandler(core.TelegramCommandHandler):
             await self._render_menu(chat_id, await self._status_text(chat_id),
                 keyboard([("Connect account", "menu:at_login"), ("Account link", "signals:register")],
                          [("Back", "menu:main")]))
+        elif target == "lab" or target.startswith("lab:"):
+            sub = target.split(":", 1)[1] if ":" in target else "menu"
+            await self._dispatch("at_lab", chat_id, sender_id=sender_id, args=sub)
         elif target == "help":
             await self._render_menu(chat_id, HELP_TEXT,
                 keyboard([("Signal status", "signals:status"), ("Stop signals", "signals:stop")], [("Back", "menu:main")]))
@@ -364,7 +367,7 @@ class TelegramCommandHandler(core.TelegramCommandHandler):
         if command in ADMIN_ONLY_COMMANDS:
             if from_menu or not self._is_admin(sender_id, chat_id):
                 return
-            if command in {"at_halt", "at_resume"}:
+            if command in {"at_halt", "at_resume", "at_lab", "lab"}:
                 await self._autotrade_safe(command, chat_id, sender_id, args, True)
             elif command in {"admin", "health"}:
                 await self._send_command_reply(chat_id, await self._admin_report_with_payouts(), command=command)

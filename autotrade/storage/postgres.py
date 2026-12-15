@@ -9,6 +9,8 @@ from pathlib import Path
 from typing import Any
 
 from ..trading.models import TradeRecord, TradingSettings
+from ..trading.shadow import ShadowRecord
+from ..trading.experiment import ExperimentConfig
 from .repo import BalanceRow, BotState, CredentialRow
 from .transient import is_transient
 
@@ -25,11 +27,46 @@ create table if not exists autotrade_balances (
   primary key (user_id, kind)
 );
 alter table autotrade_balances enable row level security;
+
+create table if not exists autotrade_shadow_trades (
+  id                     text        primary key,
+  experiment_id          text        not null,
+  user_id                text        not null,
+  asset                  text        not null,
+  original_direction     text        not null,
+  hypothetical_direction text        not null,
+  entry_timestamp        timestamptz not null default now(),
+  expiry_seconds         integer     not null,
+  entry_price            numeric,
+  settlement_price       numeric,
+  hypothetical_outcome   text        check (hypothetical_outcome in ('win','loss','draw','incomplete')),
+  status                 text        not null default 'pending' check (status in ('pending','settled','incomplete')),
+  data_quality           text        not null default 'complete',
+  reason                 text        not null default '',
+  meta                   jsonb       not null default '{}'::jsonb,
+  settled_at             timestamptz
+);
+create index if not exists autotrade_shadow_exp on autotrade_shadow_trades (experiment_id, entry_timestamp desc);
+create index if not exists autotrade_shadow_user on autotrade_shadow_trades (user_id, entry_timestamp desc);
+alter table autotrade_shadow_trades enable row level security;
+
+create table if not exists autotrade_experiments (
+  id         text        primary key,
+  name       text        not null,
+  config     jsonb       not null,
+  updated_at timestamptz not null default now()
+);
+alter table autotrade_experiments enable row level security;
 """
 
 _TRADE_COLUMNS = {"status", "broker_trade_id", "outcome", "profit", "settled_at", "error", "opened_at"}
 _TRADE_SELECT = ("user_id, client_ref, mode, asset, direction, stake, expiry_seconds, status, broker_trade_id, "
                  "payout, outcome, profit, reason, meta, opened_at, settled_at, error")
+
+_SHADOW_SELECT = ("id, experiment_id, user_id, asset, original_direction, hypothetical_direction, "
+                  "entry_timestamp, expiry_seconds, entry_price, settlement_price, hypothetical_outcome, "
+                  "status, data_quality, reason, meta, settled_at")
+_SHADOW_COLUMNS = {"settlement_price", "hypothetical_outcome", "status", "data_quality", "settled_at", "meta"}
 
 
 def _trade(r) -> TradeRecord:
@@ -37,6 +74,18 @@ def _trade(r) -> TradeRecord:
                        expiry_seconds=r[6], status=r[7], broker_trade_id=r[8], payout=r[9], outcome=r[10],
                        profit=float(r[11]) if r[11] is not None else None, reason=r[12], meta=r[13] or {},
                        opened_at=r[14], settled_at=r[15], error=r[16])
+
+
+def _shadow_record(r) -> ShadowRecord:
+    return ShadowRecord(
+        id=r[0], experiment_id=r[1], user_id=r[2], asset=r[3],
+        original_direction=r[4], hypothetical_direction=r[5],
+        entry_timestamp=r[6], expiry_seconds=r[7],
+        entry_price=float(r[8]) if r[8] is not None else None,
+        settlement_price=float(r[9]) if r[9] is not None else None,
+        hypothetical_outcome=r[10], status=r[11], data_quality=r[12],
+        reason=r[13], meta=r[14] or {}, settled_at=r[15]
+    )
 
 
 class PostgresRepository:
@@ -78,8 +127,7 @@ class PostgresRepository:
             async with self._pool.connection() as conn:
                 await conn.execute(MIGRATIONS)
         except Exception as exc:     # e.g. no CREATE privilege: balances just are not persisted
-            import logging
-            logging.getLogger("autotrade.postgres").warning("start-up migration failed: %s", type(exc).__name__)
+            log.warning("auto-trade migrations skipped: %s", exc)
 
     async def close(self) -> None:
         await self._pool.close()
@@ -119,55 +167,71 @@ class PostgresRepository:
         raise RuntimeError("unreachable read retry state")
 
     # credentials -----------------------------------------------------------------------------
-    async def upsert_credential(self, row: CredentialRow) -> None:
+    async def upsert_credential(self, r: CredentialRow) -> None:
         await self._exec(
-            """insert into autotrade_credentials (user_id, kind, ciphertext, key_version, status, captured_at,
-                   last_checked_at, last_error, meta)
-               values (%s,%s,%s,%s,%s,coalesce(%s, now()),%s,%s,%s)
-               on conflict (user_id, kind) do update set ciphertext=excluded.ciphertext,
-                   key_version=excluded.key_version, status=excluded.status, captured_at=excluded.captured_at,
-                   last_checked_at=excluded.last_checked_at, last_error=excluded.last_error, meta=excluded.meta""",
-            (row.user_id, row.kind, row.ciphertext, row.key_version, row.status, row.captured_at,
-             row.last_checked_at, row.last_error, json.dumps(row.meta)))
+            """insert into autotrade_credentials (user_id, kind, ciphertext, key_version, status, meta, captured_at)
+               values (%s,%s,%s,%s,%s,%s,coalesce(%s, now()))
+               on conflict (user_id, kind) do update set ciphertext=excluded.ciphertext, key_version=excluded.key_version,
+                   status=excluded.status, meta=excluded.meta, captured_at=excluded.captured_at, last_error=null""",
+            (r.user_id, r.kind, r.ciphertext, r.key_version, r.status, json.dumps(r.meta), r.captured_at))
 
-    @staticmethod
-    def _cred(r) -> CredentialRow:
-        return CredentialRow(r[0], r[1], bytes(r[2]), r[3], r[4], r[5], r[6], r[7], r[8] or {})
+    async def get_credential(self, user_id: str, kind: str) -> CredentialRow | None:
+        rows = await self._all(
+            "select user_id, kind, ciphertext, key_version, status, captured_at, last_checked_at, last_error, meta "
+            "from autotrade_credentials where user_id=%s and kind=%s", (user_id, kind))
+        if not rows:
+            return None
+        r = rows[0]
+        meta = r[8] if isinstance(r[8], dict) else (json.loads(r[8]) if r[8] else {})
+        return CredentialRow(user_id=r[0], kind=r[1], ciphertext=bytes(r[2]), key_version=r[3], status=r[4],
+                             captured_at=r[5], last_checked_at=r[6], last_error=r[7], meta=meta)
 
-    _CRED = "user_id, kind, ciphertext, key_version, status, captured_at, last_checked_at, last_error, meta"
+    async def list_credentials(self, user_id: str) -> list[CredentialRow]:
+        rows = await self._all(
+            "select user_id, kind, ciphertext, key_version, status, captured_at, last_checked_at, last_error, meta "
+            "from autotrade_credentials where user_id=%s", (user_id,))
+        out = []
+        for r in rows:
+            meta = r[8] if isinstance(r[8], dict) else (json.loads(r[8]) if r[8] else {})
+            out.append(CredentialRow(user_id=r[0], kind=r[1], ciphertext=bytes(r[2]), key_version=r[3], status=r[4],
+                                     captured_at=r[5], last_checked_at=r[6], last_error=r[7], meta=meta))
+        return out
 
-    async def get_credential(self, user_id, kind):
-        rows = await self._all(f"select {self._CRED} from autotrade_credentials where user_id=%s and kind=%s", (user_id, kind))
-        return self._cred(rows[0]) if rows else None
+    async def mark_credential(self, user_id: str, kind: str, status: str, error: str | None, now: datetime) -> None:
+        await self._exec(
+            "update autotrade_credentials set status=%s, last_error=%s, last_checked_at=%s where user_id=%s and kind=%s",
+            (status, error, now, user_id, kind))
 
-    async def list_credentials(self, user_id):
-        return [self._cred(r) for r in await self._all(f"select {self._CRED} from autotrade_credentials where user_id=%s", (user_id,))]
-
-    async def mark_credential(self, user_id, kind, status, error, now) -> None:
-        await self._exec("update autotrade_credentials set status=%s, last_error=%s, last_checked_at=%s where user_id=%s and kind=%s",
-                         (status, error, now, user_id, kind))
-
-    async def delete_credentials(self, user_id) -> None:
+    async def delete_credentials(self, user_id: str) -> None:
         await self._exec("delete from autotrade_credentials where user_id=%s", (user_id,))
 
-    async def delete_credential(self, user_id, kind) -> None:
+    async def delete_credential(self, user_id: str, kind: str) -> None:
         await self._exec("delete from autotrade_credentials where user_id=%s and kind=%s", (user_id, kind))
 
-    async def list_credentials_to_recheck(self, older_than, limit):
+    async def list_credentials_to_recheck(self, older_than: datetime, limit: int) -> list[CredentialRow]:
         rows = await self._all(
-            f"select {self._CRED} from autotrade_credentials where status='active' "
-            "and (last_checked_at is null or last_checked_at < %s) order by last_checked_at nulls first limit %s",
-            (older_than, limit))
-        return [self._cred(r) for r in rows]
+            "select user_id, kind, ciphertext, key_version, status, captured_at, last_checked_at, last_error, meta "
+            "from autotrade_credentials where status='active' and (last_checked_at is null or last_checked_at < %s) "
+            "order by last_checked_at nulls first limit %s", (older_than, limit))
+        out = []
+        for r in rows:
+            meta = r[8] if isinstance(r[8], dict) else (json.loads(r[8]) if r[8] else {})
+            out.append(CredentialRow(user_id=r[0], kind=r[1], ciphertext=bytes(r[2]), key_version=r[3], status=r[4],
+                                     captured_at=r[5], last_checked_at=r[6], last_error=r[7], meta=meta))
+        return out
 
     # settings --------------------------------------------------------------------------------
-    async def get_settings(self, user_id) -> TradingSettings:
+    async def get_settings(self, user_id: str) -> TradingSettings:
         rows = await self._all("select settings from autotrade_settings where user_id=%s", (user_id,))
-        return TradingSettings.from_dict(rows[0][0]) if rows else TradingSettings()
+        if not rows:
+            return TradingSettings()
+        raw = rows[0][0]
+        data = raw if isinstance(raw, dict) else json.loads(raw)
+        return TradingSettings.from_dict(data)
 
-    async def save_settings(self, user_id, settings: TradingSettings) -> None:
+    async def save_settings(self, user_id: str, settings: TradingSettings) -> None:
         await self._exec(
-            """insert into autotrade_settings (user_id, settings) values (%s,%s)
+            """insert into autotrade_settings (user_id, settings, updated_at) values (%s,%s,now())
                on conflict (user_id) do update set settings=excluded.settings, updated_at=now()""",
             (user_id, json.dumps(settings.to_dict())))
 
@@ -218,6 +282,73 @@ class PostgresRepository:
         return {"trades": r[0], "settled": r[1], "open": r[2], "failed": r[3], "wins": r[4], "losses": r[5],
                 "draws": r[6], "win_rate": round(r[4] / decided * 100, 1) if decided else None,
                 "net_profit": round(float(r[7]), 2)}
+
+    async def get_all_trades_for_stats(self, user_id: str, since: datetime | None = None, experiment_id: str | None = None) -> list[TradeRecord]:
+        rows = await self._all(
+            f"select {_TRADE_SELECT} from autotrade_trades where user_id=%s and (%s::timestamptz is null or opened_at >= %s)",
+            (user_id, since, since)
+        )
+        trades = [_trade(r) for r in rows]
+        if experiment_id is not None:
+            trades = [t for t in trades if t.meta.get("experiment_id") == experiment_id]
+        return trades
+
+    # shadow trades ---------------------------------------------------------------------------
+    async def insert_shadow_trade(self, r: ShadowRecord) -> None:
+        await self._exec(
+            """insert into autotrade_shadow_trades (
+                   id, experiment_id, user_id, asset, original_direction, hypothetical_direction,
+                   entry_timestamp, expiry_seconds, entry_price, settlement_price,
+                   hypothetical_outcome, status, data_quality, reason, meta, settled_at)
+               values (%s,%s,%s,%s,%s,%s,coalesce(%s, now()),%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
+            (r.id, r.experiment_id, r.user_id, r.asset, r.original_direction, r.hypothetical_direction,
+             r.entry_timestamp, r.expiry_seconds, r.entry_price, r.settlement_price,
+             r.hypothetical_outcome, r.status, r.data_quality, r.reason, json.dumps(r.meta), r.settled_at))
+
+    async def update_shadow_trade(self, record_id: str, **changes: Any) -> None:
+        cols = [c for c in changes if c in _SHADOW_COLUMNS]
+        if not cols:
+            return
+        vals = []
+        for c in cols:
+            v = changes[c]
+            if c == "meta":
+                vals.append(json.dumps(v))
+            else:
+                vals.append(v)
+        sets = ", ".join(f"{c}=%s" for c in cols)
+        await self._exec(f"update autotrade_shadow_trades set {sets} where id=%s", tuple(vals) + (record_id,))
+
+    async def list_shadow_trades(self, user_id: str, experiment_id: str | None = None, since: datetime | None = None) -> list[ShadowRecord]:
+        rows = await self._all(
+            f"select {_SHADOW_SELECT} from autotrade_shadow_trades where user_id=%s "
+            "and (%s::text is null or experiment_id=%s) and (%s::timestamptz is null or entry_timestamp >= %s) "
+            "order by entry_timestamp desc", (user_id, experiment_id, experiment_id, since, since))
+        return [_shadow_record(r) for r in rows]
+
+    # experiments -----------------------------------------------------------------------------
+    async def save_experiment(self, exp: ExperimentConfig) -> None:
+        await self._exec(
+            """insert into autotrade_experiments (id, name, config, updated_at) values (%s,%s,%s,now())
+               on conflict (id) do update set name=excluded.name, config=excluded.config, updated_at=now()""",
+            (exp.id, exp.name, json.dumps(exp.to_snapshot())))
+
+    async def get_experiment(self, experiment_id: str) -> ExperimentConfig | None:
+        rows = await self._all("select config from autotrade_experiments where id=%s", (experiment_id,))
+        if not rows:
+            return None
+        raw = rows[0][0]
+        data = raw if isinstance(raw, dict) else json.loads(raw)
+        return ExperimentConfig.from_dict(data)
+
+    async def list_experiments(self) -> list[ExperimentConfig]:
+        rows = await self._all("select config from autotrade_experiments order by updated_at desc")
+        out = []
+        for r in rows:
+            raw = r[0]
+            data = raw if isinstance(raw, dict) else json.loads(raw)
+            out.append(ExperimentConfig.from_dict(data))
+        return out
 
     # bot state / audit -----------------------------------------------------------------------
     async def set_bot_state(self, s: BotState) -> None:

@@ -21,6 +21,9 @@ from ..storage.repo import BalanceRow, BotState, Repository, summarize
 from ..vault.service import TokenVault
 from .broker import BrokerClient, TradeOutcome, account_is_demo, map_exception
 from .models import DEMO, Decision, TradeRecord, TradingSettings
+from .experiment import ExperimentConfig, ExperimentState, SUPPORTED_EXPIRIES, DEFAULT_EXPIRY
+from .shadow import create_shadow_record, evaluate_shadow_outcome
+from ..errors import SettingsError
 from .risk import RiskManager, RiskState
 from .router import display_asset_name, route
 from .rotation import scan_and_select_best_asset, select_open_asset
@@ -158,6 +161,8 @@ class UserWorker:
         self.last_error: str | None = None
         self.last_reject: str | None = None
         self.desired = True
+        self.experiment: ExperimentConfig | None = None
+        self.experiment_state: ExperimentState | None = None
         self._stop = asyncio.Event()
         self._drain_on_stop = True
         self._last_trade_at: float | None = None
@@ -241,6 +246,22 @@ class UserWorker:
             self._refresh_balance(target_broker),
             name=f"balance-refresh-{self.user_id}"
         )
+
+    def set_experiment(self, exp: ExperimentConfig | None) -> None:
+        if exp is not None:
+            if self.settings.mode != DEMO or (self._client_is_demo is False):
+                raise SettingsError("Experimental trading requires a verified Demo account.")
+            self.experiment = exp
+            self.experiment_state = ExperimentState(exp)
+        else:
+            self.experiment = None
+            self.experiment_state = None
+
+    def get_experiment(self) -> ExperimentConfig | None:
+        return self.experiment
+
+    def get_experiment_state(self) -> ExperimentState | None:
+        return self.experiment_state
 
     def request_stop(self, drain: bool = True) -> None:
         self.desired = False
@@ -700,13 +721,34 @@ class UserWorker:
                 self._note('inactive_asset')
                 return
             recovery = d.meta.get("martingale_recovery") is True
-            if s.stake_mode == "martingale" and (self._martingale_active or self._trackers) and not recovery:
+            effective_stake_mode = self.experiment.trading_type if self.experiment else s.stake_mode
+            if effective_stake_mode == "martingale" and (self._martingale_active or self._trackers) and not recovery:
                 self._note("martingale_in_progress")
                 return
             if not recovery:
                 self.stakes.step = 0
+
+            # Experiment limit and mode verification
+            if self.experiment and self.experiment.status == "running":
+                if self.settings.mode != DEMO or (self._client_is_demo is False):
+                    self._note("experiment_requires_demo")
+                    return
+                stake = self.stakes.stake_for(s) if not self.experiment else (
+                    self.stakes.stake_for(s) if self.experiment.trading_type == "martingale" else float(self.experiment.stake)
+                )
+                can_trade, reason = await self.experiment_state.check_and_reserve(self._clock.monotonic(), stake)
+                if not can_trade:
+                    self._note(f"experiment_limit_{reason}")
+                    self.status = WorkerStatus.PAUSED
+                    return
+
             self._idle_since = self._clock.monotonic()
-            await self._execute_trade(broker, d, s, symbols, pushed=pushed, payout=payout)
+            try:
+                await self._execute_trade(broker, d, s, symbols, pushed=pushed, payout=payout)
+            except Exception:
+                if self.experiment and self.experiment_state and not recovery:
+                    await self.experiment_state.rollback_reservation()
+                raise
 
     async def _execute_trade(self, broker: BrokerClient, d: Decision, s: TradingSettings, symbols: tuple[str, ...],
                          *, pushed: bool = False, payout: int | None = None) -> None:
@@ -714,7 +756,13 @@ class UserWorker:
         day = utc_day_start(self._clock.utcnow())
         pnl = await self._repo.realized_pnl_since(self.user_id, day, s.mode)
         self.stakes.sync(s, day)
-        stake = self.stakes.stake_for(s)
+        if self.experiment:
+            if self.experiment.trading_type == "martingale":
+                stake = self.stakes.stake_for(s)
+            else:
+                stake = float(self.experiment.stake)
+        else:
+            stake = self.stakes.stake_for(s)
         # A pushed GBot signal was produced from a fresh closed candle; its freshness is its valid_until.
         ages = [0.0] if pushed else [self._feed.age(sym) for sym in symbols]
         # GBot signals: each is a distinct confirmed setup (duplicates are already refused by id), so the
@@ -788,16 +836,66 @@ class UserWorker:
         self._alerted_reason = None
         self._last_trade_at = now          # cooldown starts before the order, so a failure cannot cause rapid retries
         ref = uuid.uuid4().hex
-        meta = {**d.meta, **({"signal_id": d.signal_id, "source": "gbot_signal"} if d.signal_id else {}),
-                "stake_mode": s.stake_mode, "stake_step": self.stakes.step}
+        recovery = d.meta.get("martingale_recovery") is True
+        original_direction = d.direction
+        if recovery:
+            executed_direction = d.direction
+            exec_mode = "reverse" if (self.experiment and self.experiment.mode == "reverse") else "normal"
+        elif self.experiment and self.experiment.mode == "reverse":
+            executed_direction = "PUT" if d.direction == "CALL" else "CALL"
+            exec_mode = "reverse"
+        else:
+            executed_direction = d.direction
+            exec_mode = "normal"
+
+        if self.experiment:
+            expiry = self.experiment.expiry_seconds
+        else:
+            expiry = s.expiry_seconds if s.expiry_seconds in SUPPORTED_EXPIRIES else TRADE_EXPIRY_SECONDS
+
+        meta = {
+            **d.meta,
+            **({"signal_id": d.signal_id, "source": "gbot_signal"} if d.signal_id else {}),
+            "stake_mode": self.experiment.trading_type if self.experiment else s.stake_mode,
+            "stake_step": self.stakes.step,
+            "original_direction": original_direction,
+            "executed_direction": executed_direction,
+            "execution_mode": exec_mode,
+        }
+        if self.experiment:
+            meta["experiment_id"] = self.experiment.id
+            meta["config_hash"] = self.experiment.config_hash()
+            meta["config_snapshot"] = self.experiment.to_snapshot()
+
         name = self._asset_name(d)
-        expiry = TRADE_EXPIRY_SECONDS            # identical for Demo and Real
-        rec = TradeRecord(self.user_id, ref, s.mode, d.asset, d.direction, stake, expiry,
+        rec = TradeRecord(self.user_id, ref, s.mode, d.asset, executed_direction, stake, expiry,
                           payout=payout, reason=d.reason, meta=meta, opened_at=self._clock.utcnow())
         await self._repo.insert_trade(rec)
+
+        shadow_id = None
+        hypo_dir = None
+        entry_px = None
+        if self.experiment and self.experiment.shadow_enabled:
+            hypo_dir = "PUT" if executed_direction == "CALL" else "CALL"
+            entry_px = d.meta.get("entry_price") or (getattr(self._feed, "price", lambda a: None)(d.asset) if self._feed else None)
+            shadow_rec = create_shadow_record(
+                experiment_id=self.experiment.id,
+                user_id=self.user_id,
+                asset=d.asset,
+                original_direction=original_direction,
+                hypothetical_direction=hypo_dir,
+                entry_timestamp=self._clock.utcnow(),
+                expiry_seconds=expiry,
+                entry_price=entry_px,
+                reason=d.reason,
+                meta={"parent_ref": ref},
+            )
+            await self._repo.insert_shadow_trade(shadow_rec)
+            shadow_id = shadow_rec.id
+
         t_order_submit = self._clock.monotonic()
         try:
-            trade_id = await broker.place(d.asset, d.direction, stake, expiry)
+            trade_id = await broker.place(d.asset, executed_direction, stake, expiry)
         except BrokerError as exc:
             await self._repo.update_trade(self.user_id, ref, status="failed", error=str(exc)[:200])
             self._alert(failed_text(asset=name, direction=d.direction, setup=d.reason or ""))
@@ -829,9 +927,11 @@ class UserWorker:
                                 step=meta["stake_step"] if s.stake_mode == "martingale" else None), key=ref)
         self._martingale_active = s.stake_mode == "martingale"
         self._spawn_tracker(broker, ref, trade_id, stake, payout, expiry + 45,
-                            info={"mode": s.mode, "asset": name, "direction": d.direction, "setup": setup,
+                            info={"mode": s.mode, "asset": name, "direction": executed_direction, "setup": setup,
                                   "asset_id": d.asset, "reason": d.reason, "meta": dict(d.meta),
-                                  "settings": s, "stake_step": self.stakes.step})
+                                  "settings": s, "stake_step": self.stakes.step, "expiry_seconds": expiry,
+                                  "shadow_id": shadow_id, "shadow_hypo_dir": hypo_dir,
+                                  "shadow_entry_price": entry_px, "original_direction": original_direction})
         await self._repo.update_trade(self.user_id, ref, status="open", broker_trade_id=trade_id)
 
     # -- results ------------------------------------------------------------------------------
@@ -862,6 +962,25 @@ class UserWorker:
                     if self._wake is not None:
                         self._wake.set()
             self._idle_since = self._clock.monotonic()
+            if self.experiment_state:
+                await self.experiment_state.record_outcome(out.result, profit, stake)
+
+            if info.get("shadow_id"):
+                settle_px = getattr(out, "settlement_price", None) or (getattr(self._feed, "price", lambda a: None)(info["asset_id"]) if self._feed else None)
+                hypo_outcome, s_status, s_quality = evaluate_shadow_outcome(
+                    info["shadow_hypo_dir"],
+                    info.get("shadow_entry_price"),
+                    settle_px,
+                )
+                asyncio.create_task(self._repo.update_shadow_trade(
+                    info["shadow_id"],
+                    settlement_price=settle_px,
+                    hypothetical_outcome=hypo_outcome,
+                    status=s_status,
+                    data_quality=s_quality,
+                    settled_at=self._clock.utcnow(),
+                ))
+
             if profit is None:
                 await self._repo.update_trade(self.user_id, ref, status="unknown", error="result unavailable")
             else:
@@ -905,7 +1024,7 @@ class UserWorker:
     async def _check_payout_floor(self, broker: BrokerClient, s: TradingSettings) -> None:
         """Rotate away when the active asset's live payout drops below 80%."""
         now = self._clock.monotonic()
-        if now - self._payout_checked_at < PAYOUT_CHECK_SECONDS:
+        if now - self._payout_checked_at < PAYOUT_CHECK_SECONDS or self._martingale_active or self.stakes.step > 0 or self._trackers:
             return
         self._payout_checked_at = now
         reader = getattr(broker, 'rotation_market', None)
@@ -935,7 +1054,7 @@ class UserWorker:
     async def _rotate_asset(self, broker: BrokerClient, old_symbol: str, old_name: str, reason: str = 'loss') -> str | None:
         """Read once, persist once, then announce success."""
         async with self._execution_lock:
-            if self._stop.is_set() or self._trackers:
+            if self._stop.is_set() or self._trackers or self._martingale_active or self.stakes.step > 0:
                 return None
             self._rotation_retry_at = self._clock.monotonic() + 10
             original = self.settings
@@ -1026,11 +1145,13 @@ class UserWorker:
         """Martingale: after a loss that moved the ladder up (step 1 = x2, step 2 = x4), re-enter at once on
         the same asset and direction. A win, or a loss on the last step, resets to base and waits for a signal."""
         s = self.settings
-        if result != "loss" or s.stake_mode != "martingale" or self.stakes.step == 0 or not info.get("asset_id"):
+        stake_mode = self.experiment.trading_type if self.experiment else s.stake_mode
+        if result != "loss" or stake_mode != "martingale" or self.stakes.step == 0 or not info.get("asset_id"):
             return None
         meta = {k: v for k, v in (info.get("meta") or {}).items() if k not in ("signal_id", "source")}
         meta["martingale_recovery"] = True
-        return Decision(info["asset_id"], info["direction"], TRADE_EXPIRY_SECONDS, info.get("reason") or "", meta)
+        expiry = info.get("expiry_seconds") or (self.experiment.expiry_seconds if self.experiment else TRADE_EXPIRY_SECONDS)
+        return Decision(info["asset_id"], info["direction"], expiry, info.get("reason") or "", meta)
 
     # -- daily summary ------------------------------------------------------------------------
     async def _on_settled(self, mode: str) -> None:
