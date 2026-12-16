@@ -1,7 +1,14 @@
-"""Asset rotation: scan-and-score the best open asset, deterministic fallback."""
+"""Asset rotation: scan-and-score the best open asset using Strategy Compatibility Scoring."""
+from __future__ import annotations
+
 import asyncio
 import logging
+from typing import Sequence
 
+from data.asset_selector import AssetScore, best_asset, score_candles
+from data.candles import Candle, CandleBuilder
+
+from .preparation import CandidateMarketBuffer
 from .router import display_asset_name, select_next_asset
 
 log = logging.getLogger("autotrade.rotation")
@@ -17,17 +24,16 @@ def select_open_asset(
 ) -> tuple[str, int] | None:
     if catalog_symbols is None:
         from market_assets import match_runtime_assets
-        # Use the scanner's exact same catalog matcher, including verified aliases.
         catalog_symbols = {a.symbol for a in match_runtime_assets(rows, payouts).values()}
 
     eligible = {}
     for row in rows:
-        symbol = row.get('symbol')
+        symbol = row.get("symbol")
         if not isinstance(symbol, str) or not 3 <= len(symbol) <= 32:
             continue
-        if not symbol.replace('_', '').replace('-', '').replace('#', '').isalnum():
+        if not symbol.replace("_", "").replace("-", "").replace("#", "").isalnum():
             continue
-        if not row.get('is_active', row.get('is_open', False)):
+        if not row.get("is_active", row.get("is_open", False)):
             continue
         if symbol in cooling:
             continue
@@ -40,21 +46,29 @@ def select_open_asset(
     return select_next_asset(eligible, exclude=old, min_payout=minimum, catalog_symbols=catalog_symbols)
 
 
-async def scan_and_select_best_asset(broker, rows, payouts, old, minimum=80, cooling=frozenset(),
-                                     catalog_symbols=None, max_scan=12):
-    """Auto-Select Best Asset scan for rotations: payout >= 80%, not cooling, not the old asset,
-    scored on recent closed 1-minute candles (trend vs consolidation). If no asset scores well
-    or candles are unavailable, fall back to the highest-payout eligible asset (never random,
-    never the old one). Returns (symbol, payout, score_or_None) or None."""
+async def scan_and_select_best_asset(
+    broker,
+    rows: list[dict],
+    payouts: dict,
+    old: str,
+    minimum: int = 80,
+    cooling: frozenset | set = frozenset(),
+    catalog_symbols: set | frozenset | None = None,
+    max_scan: int = 12,
+    buffer: CandidateMarketBuffer | None = None,
+    allow_payout_fallback: bool = True,
+) -> tuple[str, int, int | None] | None:
+    """Auto-Select Best Asset scan for rotations using Strategy Compatibility Scoring:
+    payout >= 80%, not cooling, not the old asset, scored on recent closed 1-minute candles.
+    Returns (symbol, payout, score_or_None) or None."""
     fallback = select_open_asset(rows, payouts, old, minimum, cooling, catalog_symbols)
     if fallback is None:
         return None
     history = getattr(broker, "candle_history", None)
-    if not callable(history):
-        return fallback[0], fallback[1], None
+    if not callable(history) and buffer is None:
+        return (fallback[0], fallback[1], None) if allow_payout_fallback else None
+
     try:
-        from data.asset_selector import AssetScore, best_asset, score_candles
-        from data.candles import Candle, CandleBuilder
         floor = max(80, minimum)
         pool = []
         for row in rows:
@@ -70,8 +84,17 @@ async def scan_and_select_best_asset(broker, rows, payouts, old, minimum=80, coo
         pool.sort(key=lambda x: -x[1])
         slots = asyncio.Semaphore(4)
 
-        async def one(sym, pay):
+        async def one(sym: str, pay: int):
             try:
+                if buffer is not None:
+                    cached = buffer.get(sym, 0.0, max_age=float("inf"))
+                    if cached:
+                        t, r, pp, total = score_candles(cached, pay)
+                        return AssetScore(sym, display_asset_name(sym), pay, t, r, pp, total)
+
+                if not callable(history):
+                    return None
+
                 async with slots:
                     data = await asyncio.wait_for(history(sym, 60, 60 * 25), timeout=5)
                 if data and isinstance(data[0], Candle):
@@ -80,6 +103,8 @@ async def scan_and_select_best_asset(broker, rows, payouts, old, minimum=80, coo
                     b = CandleBuilder(period_seconds=60, max_candles=30)
                     b.seed(data or [])
                     candles = list(b.closed)
+                if buffer is not None and candles:
+                    buffer.store(sym, candles, 0.0)
                 t, r, pp, total = score_candles(candles, pay)
                 return AssetScore(sym, display_asset_name(sym), pay, t, r, pp, total)
             except asyncio.CancelledError:
@@ -94,5 +119,6 @@ async def scan_and_select_best_asset(broker, rows, payouts, old, minimum=80, coo
     except asyncio.CancelledError:
         raise
     except Exception as exc:
-        log.warning("rotation scan failed (%s); using payout fallback", type(exc).__name__)
-    return fallback[0], fallback[1], None
+        log.warning("rotation scan failed (%s)", type(exc).__name__)
+
+    return (fallback[0], fallback[1], None) if allow_payout_fallback else None

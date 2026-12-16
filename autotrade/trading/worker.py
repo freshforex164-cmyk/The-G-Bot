@@ -30,6 +30,7 @@ from .rotation import scan_and_select_best_asset, select_open_asset
 from .strategy import STRATEGIES, MultiAssetStrategy, Strategy
 from .mrvc import MRVCDecision, validate_recovery_thesis
 from .reselection import evaluate_assets, ready_history, SWITCH_COOLDOWN_SECONDS
+from .preparation import CandidateMarketBuffer
 from data.candles import Candle, CandleBuilder
 
 log = logging.getLogger("autotrade.worker")
@@ -165,6 +166,7 @@ class UserWorker:
         self._selection_idle = False
         self._selection_after = None
         self._warm_history: dict = {}
+        self._market_buffer = CandidateMarketBuffer()
         self._intelligence_task: asyncio.Task | None = None
         self._intelligence_lock = asyncio.Lock()
         self.last_intelligence: dict = {}
@@ -1166,7 +1168,8 @@ class UserWorker:
                 self._cooldown = {k: v for k, v in self._cooldown.items() if v > now}
                 self._cooldown[old_symbol] = now + ROTATION_COOLDOWN_SECONDS
                 picked = await scan_and_select_best_asset(
-                    broker, rows, payouts, old_symbol, original.min_payout, set(self._cooldown))
+                    broker, rows, payouts, old_symbol, original.min_payout, set(self._cooldown),
+                    buffer=self._market_buffer, allow_payout_fallback=True)
                 if picked is None:
                     self._note('no_eligible_rotation_asset')
                     self._rotation_pending = None
@@ -1409,7 +1412,8 @@ class UserWorker:
 
                 eval_res = await evaluate_assets(
                     broker, rows, payouts, current_asset,
-                    minimum=self.settings.min_payout, now=now, cooling=cooling
+                    minimum=self.settings.min_payout, now=now, cooling=cooling,
+                    buffer=self._market_buffer
                 )
                 self.last_intelligence["reselection"] = {
                     "chosen": eval_res.chosen,

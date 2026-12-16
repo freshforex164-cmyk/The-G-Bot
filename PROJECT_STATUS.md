@@ -149,3 +149,20 @@
 - **Automated Verification**:
   - Added test suites `autotrade/tests/test_mrvc.py` (6 tests), `autotrade/tests/test_dynamic_reselection.py` (3 tests), and `autotrade/tests/test_mode_coordination.py` (3 tests).
   - All 695 tests passing across the repository (355 autotrade, 340 root, 4 postgres skipped).
+
+## Stage 2 — Intelligent Asset Selection & Strategy Compatibility Scoring (2026-12-16)
+- **Strategy Compatibility Scoring (SCS)**:
+  - Upgraded G BOT's asset selection from crude trend/payout ranking to a multi-dimensional Strategy Compatibility Score (`evaluate_strategy_compatibility`) measuring suitability for G BOT's price-action strategy (`UP_PULLBACK_SELL`, `UP_CONTINUATION_BUY`, `DOWN_PULLBACK_BUY`, `DOWN_CONTINUATION_SELL`).
+  - Evaluates six distinct structural dimensions: Trend Structure (0–20), Pullback Quality (0–20: 20–60% retracement depth, 1–3 bar duration, controlled candle range vs. ATR), Continuation Quality (0–15: follow-through closes near extremes), Candle Quality (0–15: body-to-range ratio, directional pressure), Market Rhythm (0–10: healthy flip ratio 0.12–0.45 vs. erratic chop), Volatility Extension (0–10: ATR viability and extension limit from baseline), plus Payout Points (0–10). Total score bounded at 0–100.
+  - Symmetrical evaluation for bullish and bearish market regimes; high payout (even 100%) cannot turn an unsuitable or choppy market into an eligible candidate.
+  - An orderly trend with clean pullbacks (score ~80) cleanly outranks a steep runaway vertical trend with zero pullbacks (score ~64) and decisively rejects chop (score ~20) and erratic whipsaws (score ~25).
+- **Unified Pipeline & Safe Idling**:
+  - Replaced divergent selection paths with a single coherent policy across manual Auto-Select, automatic startup, post-trade reselection, and rotation.
+  - Eliminated silent fallback to unsuitable highest-payout assets when no candidate qualifies: workers safely remain idle (`no_ready_eligible_asset` / `no_eligible_rotation_asset`) rather than forcing entries on choppy charts.
+  - Retained backward-compatible 4-tuple unpacking `(trend, rhythm, payout_points, total)` via `ScoredCandles` tuple subclass while exposing rich breakdown diagnostics.
+- **Candidate Market Data Preparation (`CandidateMarketBuffer`)**:
+  - Implemented `CandidateMarketBuffer` in `autotrade/trading/preparation.py` maintaining rolling bounded closed-candle histories (up to 60 candles for top candidate assets).
+  - Eliminates redundant broker history fetches during evaluation and provides instant strategy seeding (`worker._warm_history`) when an asset switch occurs.
+- **Automated Verification**:
+  - Added dedicated test suites `tests/test_strategy_compatibility_score.py` (7 tests) and `tests/test_candidate_market_buffer.py` (3 tests).
+  - Full test suite verified: 721 passed, 4 skipped, 46 subtests passed across root and autotrade suites with 0 regressions.

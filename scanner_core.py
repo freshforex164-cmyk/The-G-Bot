@@ -379,8 +379,10 @@ class SignalScanner:
                     rows = await asyncio.wait_for(self.broker.candle_history(asset.symbol, tf, tf * 25), timeout=8)
                 builder = CandleBuilder(period_seconds=tf, max_candles=30)
                 builder.seed(rows)
-                t, r, p, total = score_candles(tuple(builder.closed), asset.payout or 0)
-                return AssetScore(asset.catalog_id, asset.display_name, int(asset.payout or 0), t, r, p, total)
+                scored = score_candles(tuple(builder.closed), asset.payout or 0)
+                t, r, p, total = scored
+                details = getattr(scored, "breakdown", {})
+                return AssetScore(asset.catalog_id, asset.display_name, int(asset.payout or 0), t, r, p, total, details=details)
             except Exception as exc:
                 logger.info("Auto-select skipped %s (%s).", asset.display_name, type(exc).__name__)
                 return None
