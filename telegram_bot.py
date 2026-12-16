@@ -421,7 +421,8 @@ class TelegramCommandHandler(core.TelegramCommandHandler):
                             await self.autotrade.set_stake(int(chat_id), val)
                             await self._render_autotrade_step(chat_id, "stake", sender_id, notice=f"✅ Trade amount set to ${val:.2f}.\n\n")
                         except Exception as exc:
-                            await self._render_autotrade_step(chat_id, "stake", sender_id, notice=f"⚠️ {html.escape(str(exc))}\n\n")
+                            err = getattr(exc, "message", None) or str(exc)
+                            await self._render_autotrade_step(chat_id, "stake", sender_id, notice=f"⚠️ {html.escape(err)}\n\n")
                     task = asyncio.create_task(handle_stake_step())
                 elif data.startswith("at:step_mode:"):
                     smode = data.removeprefix("at:step_mode:")
@@ -431,7 +432,8 @@ class TelegramCommandHandler(core.TelegramCommandHandler):
                             label = "Martingale (1x→2x→4x)" if smode == "martingale" else "Fixed Stake"
                             await self._render_autotrade_step(chat_id, "mode", sender_id, notice=f"✅ Mode set to {label}.\n\n")
                         except Exception as exc:
-                            await self._render_autotrade_step(chat_id, "mode", sender_id, notice=f"⚠️ {html.escape(str(exc))}\n\n")
+                            err = getattr(exc, "message", None) or str(exc)
+                            await self._render_autotrade_step(chat_id, "mode", sender_id, notice=f"⚠️ {html.escape(err)}\n\n")
                     task = asyncio.create_task(handle_mode_step())
                 elif data.startswith("at:set_kind:"):
                     chosen_kind = data.removeprefix("at:set_kind:")
@@ -448,7 +450,8 @@ class TelegramCommandHandler(core.TelegramCommandHandler):
                                 else:
                                     await self._render_autotrade_step(chat_id, "account", sender_id, notice="⚠️ Real account is not connected. Connect via browser pairing or SSID first.\n\n")
                         except Exception as exc:
-                            await self._render_autotrade_step(chat_id, "account", sender_id, notice=f"⚠️ {html.escape(str(exc))}\n\n")
+                            err = getattr(exc, "message", None) or str(exc)
+                            await self._render_autotrade_step(chat_id, "account", sender_id, notice=f"⚠️ {html.escape(err)}\n\n")
                     task = asyncio.create_task(handle_kind_step())
                 else:
                     nav_target = data[5:] if data.startswith("menu:") else data
@@ -819,9 +822,9 @@ class TelegramCommandHandler(core.TelegramCommandHandler):
                 which = "Real" if kind == "real" else "Demo"
                 rows = list(self.autotrade.login_markup(int(chat_id))["inline_keyboard"])
                 rows += [
-                    [("🧪 Demo" + (" ✅" if kind == "demo" else ""), "at:set_kind:demo"),
-                     ("💵 Real" + (" ✅" if kind == "real" else ""), "at:set_kind:live")],
-                    [("🔙 Back", "menu:main"), ("🏠 Main Menu", "menu:main")]
+                    [{"text": "🧪 Demo" + (" ✅" if kind == "demo" else ""), "callback_data": "at:set_kind:demo"},
+                     {"text": "💵 Real" + (" ✅" if kind == "real" else ""), "callback_data": "at:set_kind:live"}],
+                    [{"text": "🔙 Back", "callback_data": "menu:main"}, {"text": "🏠 Main Menu", "callback_data": "menu:main"}]
                 ]
                 await self._render_menu(
                     chat_id,

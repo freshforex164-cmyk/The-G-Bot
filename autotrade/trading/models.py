@@ -117,8 +117,9 @@ class TradingSettings:
                 bad(f"base_stake must be between 1 and {cap:g} in {self.mode} mode")
             if self.daily_stop_loss is not None and self.base_stake > self.daily_stop_loss:
                 bad("base_stake must not exceed daily_stop_loss")
-        if self.stake_mode == MARTINGALE and self.max_ladder_stake > cap:
-            bad(f"the martingale ladder reaches {self.max_ladder_stake:g}, above the {cap:g} stake limit; "
+        ladder_cap = cap * (2 ** MARTINGALE_MAX_STEPS) if self.mode == LIVE else cfg.max_stake
+        if self.stake_mode == MARTINGALE and self.max_ladder_stake > ladder_cap:
+            bad(f"the martingale ladder reaches {self.max_ladder_stake:g}, above the {ladder_cap:g} ladder limit; "
                 "lower base_stake, martingale_multiplier or martingale_max_steps")
         return self
 
@@ -129,9 +130,11 @@ class TradingSettings:
     def ladder_stake(self, step: int) -> float:
         """Stake for a ladder step (0 = base). Fixed mode always returns ``stake``."""
         if self.stake_mode != MARTINGALE:
-            return float(self.stake)
+            return round(float(self.stake), 2)
         step = max(0, min(int(step), MARTINGALE_MAX_STEPS))
-        return round(self.effective_base_stake * 2.0 ** step, 2)
+        base = round(float(self.effective_base_stake), 2)
+        mult = float(self.martingale_multiplier)
+        return round(base * (mult ** step), 2)
 
     @property
     def max_ladder_stake(self) -> float:

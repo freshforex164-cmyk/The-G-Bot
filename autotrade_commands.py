@@ -441,6 +441,8 @@ class AutotradeCommands:
             raise AutotradeError(422, "invalid_settings", message="choose one of the listed amounts")
         current = await self.client.settings(uid)
         patch: dict[str, Any] = {"stake": value}
+        if current.get("base_stake") is not None:
+            patch["base_stake"] = value
         note = ""
         try:
             stop_loss = current.get("daily_stop_loss")
@@ -598,8 +600,11 @@ class AutotradeCommands:
             if self.client:
                 raw = getattr(self.client, "raw_public_url", None) or getattr(self.client, "public_url", None)
                 if raw:
-                    checker = getattr(self.client, "is_public_reachable", None)
-                    reachable, err = checker() if callable(checker) else (True, "")
+                    try:
+                        checker = getattr(self.client, "is_public_reachable", None)
+                        reachable, err = checker() if callable(checker) else (True, "")
+                    except Exception:
+                        reachable, err = (True, "")
                     if not reachable:
                         diagnostic = (
                             f"⚠️ <b>Tunnel Reachability Notice:</b>\n"
@@ -1040,6 +1045,12 @@ class AutotradeCommands:
             return
         if field == "expiry_seconds" and value != 60:
             await self.reply(chat_id, "Expiry is fixed at 60 seconds (1 minute).")
+            return
+        if field == "stake" and value < 1.0:
+            await self.reply(chat_id, "Stake must be at least $1.00.")
+            return
+        if field == "base_stake" and value < 1.0:
+            await self.reply(chat_id, "Base stake must be at least $1.00.")
             return
         s = await self.client.update_settings(uid, {field: value})  # type: ignore[union-attr]
         await self.reply(chat_id, f"Saved: {name} = {_num(value)}.\n\n" + settings_summary(s))

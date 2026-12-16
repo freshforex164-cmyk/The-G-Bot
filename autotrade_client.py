@@ -141,6 +141,7 @@ class AutotradeClient:
         public_candidate = (
             os.getenv("AUTOTRADE_PUBLIC_URL", "").strip()
             or os.getenv("AUTOTRADE_PAIR_URL", "").strip()
+            or os.getenv("RENDER_EXTERNAL_URL", "").strip()
             or os.getenv("PUBLIC_URL", "").strip()
         )
         if not public_candidate and os.getenv("AUTOTRADE_PUBLIC_HOST", "").strip():
