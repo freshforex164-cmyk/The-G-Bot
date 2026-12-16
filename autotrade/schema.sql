@@ -107,3 +107,77 @@ begin
     end if;
   end loop;
 end $$;
+
+
+-- G BOT Monetization & Token Entitlement tables (Stage 1)
+create table if not exists token_balances (
+  user_id                text        primary key,
+  daily_free             integer     not null default 0 check (daily_free >= 0),
+  purchased              integer     not null default 0 check (purchased >= 0),
+  referral               integer     not null default 0 check (referral >= 0),
+  last_daily_grant_date  date,
+  created_at             timestamptz not null default now(),
+  updated_at             timestamptz not null default now()
+);
+
+create table if not exists token_reservations (
+  id                     bigserial   primary key,
+  user_id                text        not null,
+  sequence_id            text        not null unique,
+  amount                 integer     not null check (amount > 0),
+  daily_free_amount      integer     not null default 0 check (daily_free_amount >= 0),
+  purchased_amount       integer     not null default 0 check (purchased_amount >= 0),
+  referral_amount        integer     not null default 0 check (referral_amount >= 0),
+  status                 text        not null default 'pending'
+                         check (status in ('pending', 'finalized', 'released')),
+  created_at             timestamptz not null default now(),
+  updated_at             timestamptz not null default now(),
+  finalized_at           timestamptz,
+  released_at            timestamptz,
+  meta                   jsonb       not null default '{}'::jsonb
+);
+create index if not exists token_reservations_user on token_reservations (user_id, created_at desc);
+create index if not exists token_reservations_status on token_reservations (status);
+
+create table if not exists token_ledger (
+  id                     bigserial   primary key,
+  user_id                text        not null,
+  transaction_type       text        not null
+                         check (transaction_type in (
+                           'daily_grant',
+                           'daily_expiry',
+                           'reservation_created',
+                           'reservation_finalized',
+                           'reservation_released',
+                           'purchase_credit',
+                           'referral_credit',
+                           'refund',
+                           'reversal',
+                           'admin_adjustment'
+                         )),
+  amount                 integer     not null,
+  token_source           text        not null
+                         check (token_source in ('daily_free', 'purchased', 'referral', 'mixed')),
+  daily_free_delta       integer     not null default 0,
+  purchased_delta        integer     not null default 0,
+  referral_delta         integer     not null default 0,
+  sequence_id            text,
+  idempotency_key        text        not null unique,
+  created_at             timestamptz not null default now(),
+  meta                   jsonb       not null default '{}'::jsonb
+);
+create index if not exists token_ledger_user on token_ledger (user_id, created_at desc);
+create index if not exists token_ledger_seq on token_ledger (sequence_id) where sequence_id is not null;
+
+alter table token_balances     enable row level security;
+alter table token_reservations enable row level security;
+alter table token_ledger       enable row level security;
+do $$
+declare r text;
+begin
+  foreach r in array array['anon','authenticated'] loop
+    if exists (select 1 from pg_roles where rolname = r) then
+      execute format('revoke all on token_balances, token_reservations, token_ledger from %I', r);
+    end if;
+  end loop;
+end $$;
