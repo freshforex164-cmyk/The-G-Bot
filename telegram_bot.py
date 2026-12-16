@@ -311,11 +311,26 @@ class TelegramCommandHandler(core.TelegramCommandHandler):
 
         if self.autotrade_enabled and self.autotrade and self.autotrade.client:
             try:
-                sessions = await self.autotrade.client.auth_status(int(chat_id))
-                connected_txt = self.autotrade.connected_text(sessions)
-                if connected_txt:
+                bal_data = None
+                if hasattr(self.autotrade.client, "balance"):
+                    try:
+                        bal_data = await self.autotrade.client.balance(int(chat_id), fresh=False)
+                    except Exception:
+                        bal_data = None
+                val = bal_data.get("balance") if isinstance(bal_data, dict) else None
+                err = bal_data.get("error") if isinstance(bal_data, dict) else None
+                if isinstance(val, (int, float)) and not isinstance(val, bool) and not err:
                     is_returning = True
-                    conn_status = f"Connected ({connected_txt})"
+                    kind_label = bal_data.get("account", "Demo").title()
+                    conn_status = f"Connected ({kind_label} ✅ · ${val:,.2f})"
+                else:
+                    sessions = await self.autotrade.client.auth_status(int(chat_id))
+                    connected_txt = self.autotrade.connected_text(sessions)
+                    if connected_txt:
+                        is_returning = True
+                        conn_status = f"Connected ({connected_txt})"
+                    elif err == "session_expired":
+                        conn_status = "Session Expired ⚠️"
             except Exception:
                 pass
 

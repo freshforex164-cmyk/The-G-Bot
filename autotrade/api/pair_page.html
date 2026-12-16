@@ -98,6 +98,13 @@ if (!token) {
   document.getElementById("go").disabled = true;
 } else {
   window.postMessage({ type: "GBOT_PAIR_TOKEN", token: token, origin: location.origin }, "*");
+  try {
+    fetch(new URL("api/pair/ping", new URL(".", location.href)), {
+      method: "POST",
+      headers: { "Authorization": "Bearer " + token, "Content-Type": "application/json" },
+      body: JSON.stringify({ token: token, ssid: "ping_placeholder_not_a_session" })
+    }).catch(() => {});
+  } catch (e) {}
 }
 
 if (window.__GBOT_EXTENSION_ACTIVE__) {

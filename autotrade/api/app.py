@@ -342,15 +342,14 @@ def create_app(rt: Runtime, auth: Callable[..., Principal] | None = None, *,
 
     @app.get("/login", response_class=HTMLResponse)
     async def login_page() -> HTMLResponse:
-        """Phone login page (opened from the Telegram bot or your frontend): shows the real Pocket Option
-        mobile site edge to edge and puts a native input over the focused field. The token
-        travels in the URL fragment (#t=...), so it never reaches server or proxy logs."""
+        """Canonical Session Linker browser pairing interface for /login.
+        Serves the authoritative PAIR_PAGE so that users navigating to /login#t=... get
+        the exact same working Session Linker browser pairing experience as /pair."""
         nonce = secrets.token_urlsafe(16)
-        html = LOGIN_PAGE.read_text(encoding="utf-8").replace("{{NONCE}}", nonce)
+        html = PAIR_PAGE.read_text(encoding="utf-8").replace("{{NONCE}}", nonce)
         return HTMLResponse(html, headers={
-            "Content-Security-Policy": (
-                f"default-src 'none'; script-src 'nonce-{nonce}' https://telegram.org; "
-                "connect-src 'self'; img-src blob:; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'"),
+            "Content-Security-Policy": (f"default-src 'none'; script-src 'nonce-{nonce}'; connect-src 'self'; "
+                                        "style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'"),
             "Referrer-Policy": "no-referrer",
         })
 
@@ -596,6 +595,34 @@ def create_app(rt: Runtime, auth: Callable[..., Principal] | None = None, *,
             raise HTTPException(403, "this token cannot be used here")
         return sub
 
+    @app.post("/api/pair/ping", status_code=204)
+    async def pair_ping(
+        body: PairSessionPayload | None = None,
+        creds: HTTPAuthorizationCredentials | None = Depends(bearer_scheme),
+    ):
+        try:
+            tok = creds.credentials if creds else (body.token if body else None)
+            if tok:
+                user_id = _resolve_pair_user(tok, creds)
+                await rt.repo.audit(user_id, "pairing_page_opened", {"path": "/pair"})
+        except Exception:
+            pass
+        return Response(status_code=204)
+
+    @app.post("/api/pair/extension-detected", status_code=204)
+    async def pair_extension_detected(
+        body: PairSessionPayload | None = None,
+        creds: HTTPAuthorizationCredentials | None = Depends(bearer_scheme),
+    ):
+        try:
+            tok = creds.credentials if creds else (body.token if body else None)
+            if tok:
+                user_id = _resolve_pair_user(tok, creds)
+                await rt.repo.audit(user_id, "extension_detected", {})
+        except Exception:
+            pass
+        return Response(status_code=204)
+
     @app.post("/api/pair")
     @app.post("/auth/pair")
     async def pair_session(
@@ -648,6 +675,12 @@ def create_app(rt: Runtime, auth: Callable[..., Principal] | None = None, *,
             log.warning("paired session connection check failed: %s", type(exc).__name__)
             connected = False
             error_msg = type(exc).__name__
+        if connected:
+            await rt.vault.mark_valid(user_id, target_kind)
+            await rt.repo.audit(user_id, "session_verified", {"kind": target_kind, "balance": balance})
+        else:
+            await rt.vault.mark_expired(user_id, target_kind, error_msg or "unverified")
+            await rt.repo.audit(user_id, "session_verification_failed", {"kind": target_kind, "error": error_msg})
         return {"ok": True, "stored": target_kind, "connected": connected, "balance": balance, "error": error_msg}
 
     @app.post("/auth/manual-session")

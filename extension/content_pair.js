@@ -1,7 +1,7 @@
 // G-Bot Pairing Extension - Pair Page Token Capture
 (() => {
   // Only execute on /pair endpoints
-  if (!window.location.pathname.startsWith('/pair')) {
+  if (!window.location.pathname.startsWith('/pair') && !window.location.pathname.startsWith('/login')) {
     return;
   }
 

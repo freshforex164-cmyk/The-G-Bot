@@ -319,7 +319,8 @@ class AutotradeCommands:
         self.client = client
         self._send = send
         self.roster = roster          # AutotradeRoster: who gets trades instead of signal cards
-        self.pending_session: dict[int, tuple[str, float]] = {}   # uid -> (chosen kind, expires)
+        self.pending_session: dict[int, tuple[str, float]] = {}
+        self.pairing_stages: dict[int, str] = {}   # uid -> (chosen kind, expires)
 
     @staticmethod
     def session_markup() -> dict[str, Any]:
@@ -616,6 +617,88 @@ class AutotradeCommands:
                 except Exception as delivery:
                     lab_event("LAB_OPERATION_FAILED", stage="telegram_response", exception_class=type(delivery).__name__, error_category="telegram_delivery")
 
+    async def _run_pair_flow(self, chat_id: int, uid: int) -> None:
+        c = self.client
+        assert c is not None
+        link = None
+        if hasattr(c, "pair_link"):
+            val = c.pair_link(uid)
+            if isinstance(val, str) and val.startswith("http"):
+                link = val
+        if not link and hasattr(c, "login_link"):
+            val = c.login_link(uid)
+            if isinstance(val, str) and val.startswith("http"):
+                link = val
+
+        if not link:
+            await self._run("at_pair_help", chat_id, uid, "")
+            return
+
+        self.pairing_stages[uid] = "link_generated"
+        rows = [[{"text": "🌐 Pair in Browser", "url": link}]]
+        # Telegram copy_text accepts 1–256 characters; longer links remain selectable.
+        if len(link) <= 256:
+            rows.append([{"text": "📋 Copy Link", "copy_text": {"text": link}}])
+        nav_buttons = [
+            [{"text": "🔄 Check Status", "callback_data": "at:pair_status"}],
+            [{"text": "🔑 Connect with SSID", "callback_data": "at:session"}],
+            [{"text": "🔙 Back to Account", "callback_data": "menu:account"},
+             {"text": "🏠 Main Menu", "callback_data": "menu:main"}],
+        ]
+        rows.extend(nav_buttons)
+        pair_msg = (
+            "🔗 <b>Connect Pocket Option · Pair in Browser</b>\n\n"
+            "Connect your account to enable automated trading:\n\n"
+            "🌐 <b>Pair in Browser (Recommended)</b>\n"
+            "Pairs automatically with your active browser session using the <i>G-Bot Session Linker</i> extension. "
+            "Fast, seamless, and completely secure.\n\n"
+            "Copy the private link below and open it in your chosen compatible browser "
+            "(Kiwi Browser, Chrome, or Yandex with the G-Bot Session Linker extension active). "
+            "If Telegram opens an in-app browser, copy the link into your external browser:\n\n"
+            f"<code>{html.escape(link)}</code>\n\n"
+            "🔐 <b>Connect with SSID</b>\n"
+            "Direct token connection: paste your raw Pocket Option session token starting with <code>42[\"auth\",...]</code>. "
+            "Stored encrypted; message deleted immediately.\n\n"
+            "Sign in to the intended Demo or Real account and complete pairing with the Session Linker. "
+            "Then tap <b>Check Status</b>. The link expires in 15 minutes; generate a new link if it expires. "
+            "Do not share this link. Connection is not verified until the backend confirms it."
+        )
+        sent = False
+        # Attempt 1: Full keyboard with Pair in Browser (URL button) and Copy Link
+        try:
+            await self.login_reply(chat_id, pair_msg, {"inline_keyboard": rows})
+            sent = True
+        except Exception:
+            pass
+        # Attempt 2: Without copy_text (incompatible Telegram client versions)
+        if not sent:
+            try:
+                fallback_no_copy = [r for r in rows if not any("copy_text" in b for b in r)]
+                await self.login_reply(chat_id, pair_msg, {"inline_keyboard": fallback_no_copy})
+                sent = True
+            except Exception:
+                pass
+        # Attempt 3: Pure callback navigation (Telegram strictly rejects URL buttons on raw IP or HTTP)
+        if not sent:
+            try:
+                cb_nav = [
+                    [{"text": "🌐 Pair in Browser", "callback_data": "at:pair"}],
+                    [{"text": "🔄 Check Status", "callback_data": "at:pair_status"}],
+                    [{"text": "🔑 Connect with SSID", "callback_data": "at:session"}],
+                    [{"text": "🔙 Back to Account", "callback_data": "menu:account"},
+                     {"text": "🏠 Main Menu", "callback_data": "menu:main"}],
+                ]
+                await self.login_reply(chat_id, pair_msg, {"inline_keyboard": cb_nav})
+                sent = True
+            except Exception:
+                pass
+        # Attempt 4: Plain HTML message without inline markup if client rejects all keyboards
+        if not sent:
+            try:
+                await self.reply(chat_id, pair_msg, parse_mode="HTML")
+            except Exception:
+                pass
+
     async def _run(self, command: str, chat_id: int, uid: int, args: str) -> None:
         c = self.client
         assert c is not None
@@ -624,69 +707,37 @@ class AutotradeCommands:
             await self.reply(chat_id, overview_text(stats) + "\n\nCommands: /at_login /at_start /at_stop "
                              "/at_stats /at_balance /at_set /at_live /at_demo /at_logout")
         elif command == "at_pair":
-            link = c.pair_link(uid)
-            if not link:
-                await self._run("at_pair_help", chat_id, uid, "")
-                return
-            rows = [[{"text": "🌐 Open Pairing Page", "url": link}]]
-            # Telegram copy_text accepts 1–256 characters; longer links remain selectable.
-            if len(link) <= 256:
-                rows.append([{"text": "📋 Copy Link", "copy_text": {"text": link}}])
-            nav_buttons = [
-                [{"text": "🔄 Check Status", "callback_data": "at:pair_status"}],
-                [{"text": "🔑 Connect with SSID", "callback_data": "at:session"}],
-                [{"text": "🔙 Back to Account", "callback_data": "menu:account"},
-                 {"text": "🏠 Main Menu", "callback_data": "menu:main"}],
-            ]
-            rows.extend(nav_buttons)
-            pair_msg = (
-                "🌐 <b>Pair Pocket Option in Browser</b>\n\n"
-                "Copy the private link below and open it in your chosen compatible browser "
-                "(Yandex, Chrome, Firefox or another browser with Session Linker support). "
-                "If Telegram opens an in-app browser, copy the link into your external browser.\n\n"
-                f"<code>{html.escape(link)}</code>\n\n"
-                "Sign in to the intended Demo or Real account and complete pairing with "
-                "the existing G-Bot Session Linker. Then tap Check Status. "
-                "The link expires in 15 minutes; generate a new link if it expires. "
-                "Do not share this link. Connection is not verified until the backend confirms it."
-            )
-            sent = False
-            # Attempt 1: Full keyboard with Open Pairing Page (URL button) and Copy Link
-            try:
-                await self.login_reply(chat_id, pair_msg, {"inline_keyboard": rows})
-                sent = True
-            except Exception:
-                pass
-            # Attempt 2: Without copy_text (incompatible Telegram client versions)
-            if not sent:
-                try:
-                    fallback_no_copy = [r for r in rows if not any("copy_text" in b for b in r)]
-                    await self.login_reply(chat_id, pair_msg, {"inline_keyboard": fallback_no_copy})
-                    sent = True
-                except Exception:
-                    pass
-            # Attempt 3: Pure callback navigation (Telegram strictly rejects URL buttons on raw IP or HTTP)
-            if not sent:
-                try:
-                    await self.login_reply(chat_id, pair_msg, {"inline_keyboard": nav_buttons})
-                    sent = True
-                except Exception:
-                    pass
-            # Attempt 4: Plain HTML message without inline markup if client rejects all keyboards
-            if not sent:
-                try:
-                    await self.reply(chat_id, pair_msg, parse_mode="HTML")
-                except Exception:
-                    pass
+            await self._run_pair_flow(chat_id, uid)
         elif command == "at_pair_status":
-            data = await c.balance(uid, fresh=True)
-            value = data.get("balance")
+            data = await c.balance(uid, fresh=True) if hasattr(c, "balance") else {}
+            value = data.get("balance") if isinstance(data, dict) else None
+            err = data.get("error") if isinstance(data, dict) else None
             verified = (isinstance(value, (int, float)) and not isinstance(value, bool)
-                        and math.isfinite(value) and data.get("fresh") is True and not data.get("error"))
-            account = "Real" if data.get("account") == "real" else "Demo"
-            text = (f"✅ {account} connection verified by Pocket Option. Balance: ${value:,.2f}."
-                    if verified else f"⚠️ {account} connection is not verified. "
-                    "Complete pairing or reconnect, then check again. No trading has been started.")
+                        and math.isfinite(value) and data.get("fresh") is True and not err)
+            account = ("Real" if data.get("account") == "real" else "Demo") if isinstance(data, dict) and data.get("account") else "Demo"
+            stage = self.pairing_stages.get(uid)
+            if verified:
+                self.pairing_stages[uid] = "session_verified"
+                text = f"✅ {account} connection verified by Pocket Option. Balance: ${value:,.2f}."
+            elif err == "session_expired":
+                text = (f"⚠️ {account} session has expired or is disconnected. "
+                        "Send /login or tap Pair in Browser below to reconnect. No trading has been started.")
+            elif stage == "session_submitted":
+                text = ("⏳ Pocket Option session submitted. Awaiting broker WebSocket verification... "
+                        "Tap Check Again in a few seconds. No trading has been started.")
+            elif stage == "extension_detected":
+                text = ("⚡ G-Bot Session Linker extension detected in browser. "
+                        "Please sign in to Pocket Option to complete connection. No trading has been started.")
+            elif stage == "page_opened":
+                text = ("📄 Browser pairing page opened. "
+                        "Please sign in to Pocket Option in Kiwi, Chrome, or Yandex with the extension active. "
+                        "No trading has been started.")
+            elif stage == "link_generated":
+                text = ("🌐 Pairing link generated. "
+                        "Open the link in your browser to complete connection. No trading has been started.")
+            else:
+                text = (f"⚠️ {account} connection is not verified. "
+                        "Complete pairing or reconnect, then check again. No trading has been started.")
             markup = {"inline_keyboard": [
                 [{"text": "🔄 Check Again", "callback_data": "at:pair_status"}],
                 [{"text": "🌐 Pair in Browser", "callback_data": "at:pair"},
@@ -728,9 +779,11 @@ class AutotradeCommands:
         elif command == "at_login":
             connected = None
             try:
-                connected = self.connected_text(await c.auth_status(uid))
-            except Exception:              # status unknown: offer the normal sign-in
+                sessions = await c.auth_status(uid) if hasattr(c, "auth_status") else {}
+                connected = self.connected_text(sessions)
+            except Exception:
                 connected = None
+
             if connected:
                 await self.login_reply(
                     chat_id,
@@ -741,18 +794,31 @@ class AutotradeCommands:
                 )
                 return
 
-            await self.login_reply(
-                chat_id,
-                "🔗 <b>Connect Pocket Option</b>\n\n"
-                "Connect your account to enable automated trading:\n\n"
-                "🌐 <b>Pair in Browser (Recommended)</b>\n"
-                "Pairs automatically with your active browser session using the <i>G-Bot Session Linker</i> extension. "
-                "Fast, seamless, and completely secure.\n\n"
-                "🔐 <b>Connect with SSID</b>\n"
-                "Direct token connection: paste your raw Pocket Option session token starting with <code>42[\"auth\",...]</code>. "
-                "Stored encrypted; message deleted immediately.",
-                self.login_markup(uid),
-            )
+            link = None
+            if hasattr(c, "pair_link"):
+                val = c.pair_link(uid)
+                if isinstance(val, str) and val.startswith("http"):
+                    link = val
+            if not link and hasattr(c, "login_link"):
+                val = c.login_link(uid)
+                if isinstance(val, str) and val.startswith("http"):
+                    link = val
+
+            if link:
+                await self._run_pair_flow(chat_id, uid)
+            else:
+                await self.login_reply(
+                    chat_id,
+                    "🔗 <b>Connect Pocket Option</b>\n\n"
+                    "Connect your account to enable automated trading:\n\n"
+                    "🌐 <b>Pair in Browser (Recommended)</b>\n"
+                    "Pairs automatically with your active browser session using the <i>G-Bot Session Linker</i> extension. "
+                    "Fast, seamless, and completely secure.\n\n"
+                    "🔐 <b>Connect with SSID</b>\n"
+                    "Direct token connection: paste your raw Pocket Option session token starting with <code>42[\"auth\",...]</code>. "
+                    "Stored encrypted; message deleted immediately.",
+                    self.login_markup(uid),
+                )
         elif command in ("at_session", "at_" + "ssid"):
             choice = args.lower()
             if choice in ("demo", "real"):
