@@ -74,9 +74,9 @@ class Stage3MonetizationTests(unittest.IsolatedAsyncioTestCase):
             for row in menus[0]["markup"]["inline_keyboard"]
             for btn in row
         ]
-        tokens_btn = next((b for b in buttons if b["callback_data"] == "menu:tokens"), None)
-        self.assertIsNotNone(tokens_btn)
-        self.assertIn("Tokens & Packages", tokens_btn["text"])
+        wallet_btn = next((b for b in buttons if b["callback_data"] == "menu:wallet"), None)
+        self.assertIsNotNone(wallet_btn)
+        self.assertIn("Wallet & Referrals", wallet_btn["text"])
 
     # -------------------------------------------------------------
     # 2. Token Centre navigation
@@ -449,7 +449,7 @@ class Stage3MonetizationTests(unittest.IsolatedAsyncioTestCase):
         await self.press("menu:main", chat_id=5)
         menu_main = self.client.menus(5)[0]
         self.assertIn("G-Bot", menu_main["text"])
-        self.assertIn("menu:tokens", str(menu_main["markup"]))
+        self.assertIn("menu:wallet", str(menu_main["markup"]))
 
         # Test navigation to Help
         await self.press("menu:help", chat_id=5)

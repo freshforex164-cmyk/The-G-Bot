@@ -143,14 +143,11 @@ class TelegramUXRepairTests(unittest.IsolatedAsyncioTestCase):
         callbacks = [b["callback_data"] for row in markup.get("inline_keyboard", []) for b in row]
 
         expected_buttons = [
-            ("🔀 Choose Asset", "menu:assets"),
-            ("🎯 Auto-Select Best Asset", "menu:autoselect"),
-            ("📊 Signal Mode", "menu:signals"),
-            ("🤖 Auto-Trade", "menu:autotrade"),
-            ("🔗 Connect Account", "menu:connect"),
-            ("⚙️ Settings", "menu:settings"),
-            ("📚 Help Centre", "menu:help"),
-            ("🛑 Stop Trading", "signals:stop"),
+            ("👤 Account", "menu:account"),
+            ("📈 Trading", "menu:trading"),
+            ("🎯 Assets & Signals", "menu:assets_signals"),
+            ("💎 Wallet & Referrals", "menu:wallet"),
+            ("⚙️ Settings & Help", "menu:settings_help"),
         ]
         for btn_text, cb_data in expected_buttons:
             self.assertIn(btn_text, buttons)

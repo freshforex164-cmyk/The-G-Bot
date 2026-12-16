@@ -39,21 +39,29 @@ ADMIN_COMMANDS = PUBLIC_COMMANDS + core.ADMIN_COMMANDS[len(core.PUBLIC_COMMANDS)
 
 
 MENU_PARENTS: dict[str, str] = {
-    "assets": "main",
-    "autoselect": "main",
-    "signals": "main",
-    "autotrade": "main",
-    "connect": "main",
     "account": "main",
-    "settings": "main",
-    "help": "main",
+    "trading": "main",
+    "assets_signals": "main",
+    "wallet": "main",
+    "settings_help": "main",
+    "connect": "account",
+    "signals": "trading",
+    "autotrade": "trading",
+    "trading:status": "trading",
+    "assets": "assets_signals",
+    "autoselect": "assets_signals",
+    "assets:current": "assets_signals",
+    "tokens": "wallet",
+    "tokens:packages": "tokens",
+    "tokens:history": "tokens",
+    "referrals": "wallet",
+    "settings": "settings_help",
+    "help": "settings_help",
     "at_step:account": "main",
     "at_step:stake": "at_step:account",
     "at_step:mode": "at_step:stake",
+    "at_step:confirm": "at_step:mode",
     "at_step:review": "at_step:mode",
-    "tokens": "main",
-    "tokens:packages": "tokens",
-    "tokens:history": "tokens",
 }
 WELCOME_TEXT = "<b>G-Bot · Goodness AI Trader</b>\nClosed 1-minute price-action signals. Choose your next action."
 logger = logging.getLogger("gbot.navigation")
@@ -81,7 +89,16 @@ def configured_admin_ids(primary: int | None = None) -> frozenset[int]:
 
 
 def keyboard(*rows: list[tuple[str, str]]) -> dict[str, Any]:
-    return {"inline_keyboard": [[{"text": text, "callback_data": data} for text, data in row] for row in rows]}
+    inline = []
+    for row in rows:
+        r = []
+        for text, data in row:
+            if data.startswith("url:"):
+                r.append({"text": text, "url": data.removeprefix("url:")})
+            else:
+                r.append({"text": text, "callback_data": data})
+        inline.append(r)
+    return {"inline_keyboard": inline}
 
 
 class TelegramBotClient(core.TelegramBotClient):
@@ -187,11 +204,9 @@ class TelegramCommandHandler(core.TelegramCommandHandler):
 
     def _main_keyboard(self, chat_id: int | None = None, sender_id: int | None = None):
         rows = [
-            [("🔀 Choose Asset", "menu:assets"), ("🎯 Auto-Select Best Asset", "menu:autoselect")],
-            [("📊 Signal Mode", "menu:signals"), ("🤖 Auto-Trade", "menu:autotrade")],
-            [("💎 Tokens & Packages", "menu:tokens")],
-            [("🔗 Connect Account", "menu:connect"), ("⚙️ Settings", "menu:settings")],
-            [("📚 Help Centre", "menu:help"), ("🛑 Stop Trading", "signals:stop")],
+            [("👤 Account", "menu:account"), ("📈 Trading", "menu:trading")],
+            [("🎯 Assets & Signals", "menu:assets_signals")],
+            [("💎 Wallet & Referrals", "menu:wallet"), ("⚙️ Settings & Help", "menu:settings_help")],
         ]
         if chat_id is not None and sender_id is not None and self._is_admin(sender_id, chat_id):
             rows.append([("🧪 Strategy Laboratory", "lab:menu")])
@@ -460,6 +475,76 @@ class TelegramCommandHandler(core.TelegramCommandHandler):
                 self._nav_tasks.add(task)
                 task.add_done_callback(self._nav_tasks.discard)
                 return
+            elif data.startswith("at:") and not data.startswith(("at:stake:", "at:smode:", "at:go")):
+                callback_id = callback.get("id")
+                if callback_id is not None:
+                    try:
+                        await self.client.answer_callback(str(callback_id))
+                    except TelegramSendError as exc:
+                        logger.warning("Callback answer failed (%s).", type(exc).__name__)
+                chat_id = self._update_chat_id(update)
+                if chat_id is None:
+                    return
+                sender = callback.get("from", {})
+                sender_id = sender.get("id") if isinstance(sender, Mapping) else None
+                private = sender_id is not None and int(sender_id) == int(chat_id)
+                command, args = {
+                    "at:balance": ("at_balance", ""),
+                    "at:stats": ("at_stats", ""),
+                    "at:demo": ("at_demo", ""),
+                    "at:live": ("at_live", ""),
+                    "at:liveconfirm": ("at_live", "confirm"),
+                    "at:login": ("at_login", ""),
+                    "at:pair": ("at_pair", ""),
+                    "at:pair_status": ("at_pair_status", ""),
+                    "at:pair_help": ("at_pair_help", ""),
+                    "at:session": ("at_session", ""),
+                    "at:session:demo": ("at_session", "demo"),
+                    "at:session:real": ("at_session", "real"),
+                }.get(data, ("", ""))
+                if data.startswith("at:set:") and data.count(":") == 3:
+                    _, _, field, value = data.split(":")
+                    command, args = "at_set", f"{field} {value}"
+                if command and private:
+                    work = self._autotrade_safe(command, chat_id, int(sender_id), args, False)
+                    if getattr(self, "background_selection", False):
+                        task = asyncio.create_task(work)
+                        self._nav_tasks = getattr(self, "_nav_tasks", set())
+                        self._nav_tasks.add(task)
+                        task.add_done_callback(self._nav_tasks.discard)
+                    else:
+                        await work
+                return
+            elif data == "signals:stop":
+                callback_id = callback.get("id")
+                if callback_id is not None:
+                    try:
+                        await self.client.answer_callback(str(callback_id))
+                    except TelegramSendError as exc:
+                        logger.warning("Callback answer failed (%s).", type(exc).__name__)
+                chat_id = self._update_chat_id(update)
+                if chat_id is None:
+                    return
+                sender = callback.get("from", {})
+                sender_id = sender.get("id") if isinstance(sender, Mapping) else None
+                async def handle_signals_stop():
+                    if self._autotrade_allowed(chat_id):
+                        self._stop_autotrade_in_background(chat_id)
+                    await asyncio.to_thread(self.subscribers.set_subscribed, chat_id, False)
+                    await self._render_menu(
+                        chat_id,
+                        "🛑 <b>Trading & Signals Stopped</b>\n\n"
+                        "Signal notifications are now paused and any running Auto-Trade execution has been stopped safely.",
+                        keyboard([("🏠 Main Menu", "menu:main")])
+                    )
+                if getattr(self, "background_selection", False):
+                    task = asyncio.create_task(handle_signals_stop())
+                    self._nav_tasks = getattr(self, "_nav_tasks", set())
+                    self._nav_tasks.add(task)
+                    task.add_done_callback(self._nav_tasks.discard)
+                else:
+                    await handle_signals_stop()
+                return
             elif data == "lab" or data.startswith("lab:"):
                 action = data.split(":")[1] if ":" in data else "menu"
                 with lab_scope(action) as lab_cid:
@@ -608,8 +693,175 @@ class TelegramCommandHandler(core.TelegramCommandHandler):
         elif target.startswith("at_step:"):
             step = target.split(":", 1)[1]
             await self._render_autotrade_step(chat_id, step, sender_id)
-        elif target in ("account", "connect", "at_login"):
+        elif target in ("account", "menu:account"):
+            is_returning, conn_status, asset_name, is_subscribed, is_auto = await self._get_user_status(chat_id)
+            kind_str = "Demo"
+            balance_str = "Not available"
+            if self.autotrade_enabled and self.autotrade and self.autotrade.client:
+                try:
+                    settings = await self.autotrade.client.settings(int(chat_id))
+                    kind_str = "Real" if settings.get("mode") == "live" else "Demo"
+                except Exception:
+                    pass
+                try:
+                    bal_data = await self.autotrade.client.balance(int(chat_id), fresh=False)
+                    if bal_data and bal_data.get("balance") is not None and not bal_data.get("error"):
+                        balance_str = f"${bal_data['balance']:,.2f} ({bal_data.get('account', kind_str).title()})"
+                except Exception:
+                    pass
+            text = (
+                "👤 <b>Pocket Option Account</b>\n\n"
+                f"• <b>Connection Status:</b> {conn_status}\n"
+                f"• <b>Account Mode:</b> {kind_str}\n"
+                f"• <b>Verified Balance:</b> {balance_str}\n\n"
+                "Connect your Pocket Option account via browser pairing or SSID. "
+                "Demo and Real account sessions are maintained independently."
+            )
+            markup = keyboard(
+                [("🔐 Login / Connect Account", "at:login")],
+                [("🌐 Pair in Browser", "at:pair"), ("🔑 Connect with SSID", "at:session")],
+                [("🔄 Check Connection Status", "at:pair_status")],
+                [("🧪 Demo Account", "at:set_kind:demo"), ("💵 Real Account", "at:set_kind:live")],
+                [("📊 Account Balance", "at:balance")],
+                [("🔙 Back to Main Menu", "menu:main")]
+            )
+            await self._render_menu(chat_id, text, markup)
+        elif target in ("connect", "at_login"):
             await self._dispatch("at_login", chat_id, sender_id=sender_id)
+        elif target in ("trading", "menu:trading"):
+            subscriber = self.subscribers.subscribers.get(chat_id)
+            subscribed = bool(subscriber and subscriber.subscribed)
+            is_auto = self._is_auto(chat_id)
+            asset_name = self._asset_name(subscriber) if subscriber else "Not selected"
+            text = (
+                "📈 <b>Trading Centre</b>\n\n"
+                f"• <b>Selected Asset:</b> {asset_name}\n"
+                f"• <b>Signal Mode:</b> {'Active 🟢' if subscribed else 'Paused ⚪'}\n"
+                f"• <b>Auto-Trade:</b> {'Active 🟢' if is_auto else 'Idle ⚪'}\n\n"
+                "Select an option below to manage signals, configure auto-trading, or inspect live execution status:"
+            )
+            markup = keyboard(
+                [("📡 Signal Mode", "menu:signals"), ("🤖 Auto-Trade", "menu:autotrade")],
+                [("📋 Active Trading Status", "menu:trading:status")],
+                [("📜 Trading History", "at:stats"), ("🛑 Stop Trading", "signals:stop")],
+                [("🔙 Back to Main Menu", "menu:main")]
+            )
+            await self._render_menu(chat_id, text, markup)
+        elif target in ("trading:status", "menu:trading:status"):
+            is_auto = self._is_auto(chat_id)
+            subscriber = self.subscribers.subscribers.get(chat_id)
+            asset_name = self._asset_name(subscriber) if subscriber else "Not selected"
+            state = {}
+            if self.autotrade_enabled and self.autotrade:
+                try:
+                    state = await self.autotrade.setup_state(int(chat_id))
+                except Exception:
+                    pass
+            kind = str(state.get("kind", "demo")).title()
+            connected = bool(state.get("connected", False))
+            settings = state.get("settings", {})
+            stake = float(settings.get("stake", 1.0))
+            smode = str(settings.get("stake_mode", "fixed")).title()
+            text = (
+                "📋 <b>Active Trading Status</b>\n\n"
+                f"• <b>Trading State:</b> {'Active 🟢' if is_auto else 'Idle ⚪'}\n"
+                f"• <b>Account:</b> {kind} ({'Connected ✅' if connected else 'Not Connected ⚠️'})\n"
+                f"• <b>Trading Mode:</b> {smode}\n"
+                f"• <b>Current Instrument:</b> {asset_name}\n"
+                f"• <b>Base Stake:</b> ${stake:,.2f}\n"
+                f"• <b>Execution Engine:</b> {'Running' if is_auto else 'Standby'}\n\n"
+                "<i>Real-time status read directly from the G-Bot backend.</i>"
+            )
+            markup = keyboard(
+                [("🔄 Refresh Status", "menu:trading:status"), ("🛑 Stop Trading", "signals:stop")],
+                [("🔙 Back to Trading", "menu:trading"), ("🏠 Main Menu", "menu:main")]
+            )
+            await self._render_menu(chat_id, text, markup)
+        elif target in ("assets_signals", "menu:assets_signals"):
+            subscriber = self.subscribers.subscribers.get(chat_id)
+            asset_name = self._asset_name(subscriber) if subscriber else "Not selected"
+            text = (
+                "🎯 <b>Assets & Signals</b>\n\n"
+                f"• <b>Current Asset:</b> {asset_name}\n\n"
+                "• <b>Auto-Select:</b> Evaluates open assets with payout ≥80% using Strategy Compatibility Scoring (SCS) and selects the cleanest trend.\n"
+                "• <b>Manual Selection:</b> Choose specific Currencies, Commodities, Stocks or Crypto pairs.\n\n"
+                "Choose an action:"
+            )
+            markup = keyboard(
+                [("🎯 Auto-Select Best Asset", "menu:autoselect")],
+                [("🔀 Choose Asset Manually", "menu:assets")],
+                [("📊 Current Selected Asset", "menu:assets:current"), ("📡 Signal Preferences", "menu:signals")],
+                [("🔙 Back to Main Menu", "menu:main")]
+            )
+            await self._render_menu(chat_id, text, markup)
+        elif target in ("assets:current", "menu:assets:current"):
+            subscriber = self.subscribers.subscribers.get(chat_id)
+            asset_name = self._asset_name(subscriber) if subscriber else "Not selected"
+            selected_id = getattr(subscriber, "selected_asset", None)
+            payout_info = await self._payout_line(selected_id) if selected_id else "Payout: N/A"
+            text = (
+                f"📊 <b>Current Selected Asset: {asset_name}</b>\n\n"
+                f"• <b>{payout_info}</b>\n"
+                f"• <b>Status:</b> {'Active in Scanner' if selected_id else 'No asset selected'}\n\n"
+                "What would you like to do with this asset?"
+            )
+            markup = keyboard(
+                [("🤖 Auto-Trade", "menu:autotrade"), ("📊 Signal Mode", "menu:signals")],
+                [("🔀 Change Asset", "menu:assets"), ("🎯 Auto-Select Best Asset", "menu:autoselect")],
+                [("🔙 Back to Assets & Signals", "menu:assets_signals"), ("🏠 Main Menu", "menu:main")]
+            )
+            await self._render_menu(chat_id, text, markup)
+        elif target in ("wallet", "menu:wallet"):
+            from tokens.admin import is_admin_telegram_id
+            uid = sender_id or chat_id
+            uid_str = f"tg:{uid}"
+            is_admin = is_admin_telegram_id(uid)
+            bal_text = ""
+            try:
+                bal = await self.token_service.get_balance(uid_str)
+                total_display = f"{bal.total_available} (Unlimited Admin)" if is_admin else str(bal.total_available)
+                bal_text = (
+                    f"• <b>Total Available Tokens:</b> {total_display}\n"
+                    f"• <b>Daily Free:</b> {bal.daily_free} | <b>Purchased:</b> {bal.purchased} | <b>Referral:</b> {bal.referral}\n\n"
+                )
+            except Exception:
+                bal_text = "• <b>Tokens:</b> Available in Token Balance\n\n"
+            text = (
+                "💎 <b>Wallet & Referrals</b>\n\n"
+                f"{bal_text}"
+                "Manage your G-Bot auto-trade execution tokens, review ledger transaction history, or view package options:"
+            )
+            markup = keyboard(
+                [("💰 My Token Balance", "menu:tokens"), ("📦 Purchase Packages", "menu:tokens:packages")],
+                [("📜 Transaction History", "menu:tokens:history"), ("🔗 Referral Programme", "menu:referrals")],
+                [("🔙 Back to Main Menu", "menu:main")]
+            )
+            await self._render_menu(chat_id, text, markup)
+        elif target in ("referrals", "menu:referrals"):
+            text = (
+                "🔗 <b>Referral Programme</b>\n\n"
+                "The automated referral reward system is currently in preparation and will be activated in an upcoming release.\n\n"
+                "✨ <b>Upcoming Benefits:</b>\n"
+                "• Dual 100-token reward for both you and your referred trader.\n"
+                "• Automatic attribution via private Telegram deep link.\n"
+                "• Instant ledger credit upon account verification.\n\n"
+                "<i>Stay tuned for the official launch!</i>"
+            )
+            markup = keyboard(
+                [("🔙 Back to Wallet", "menu:wallet"), ("🏠 Main Menu", "menu:main")]
+            )
+            await self._render_menu(chat_id, text, markup)
+        elif target in ("settings_help", "menu:settings_help"):
+            text = (
+                "⚙️ <b>Settings & Help Centre</b>\n\n"
+                "Configure your trading preferences, manage account parameters, browse documentation, or reach out to official support:"
+            )
+            markup = keyboard(
+                [("⚙️ Trading Preferences", "menu:settings"), ("👤 Account Settings", "menu:account")],
+                [("📚 Help Centre", "menu:help"), ("💬 Contact Support", "url:https://t.me/Goodness_Forex1")],
+                [("🔙 Back to Main Menu", "menu:main")]
+            )
+            await self._render_menu(chat_id, text, markup)
         elif target in ("settings", "at_set"):
             await self._dispatch("at_set", chat_id, sender_id=sender_id)
         elif target == "help":

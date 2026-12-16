@@ -609,10 +609,10 @@ class AutotradeCommands:
             rows.extend([
                 [{"text": "🔄 Check Status", "callback_data": "at:pair_status"}],
                 [{"text": "🔑 Connect with SSID", "callback_data": "at:session"}],
-                [{"text": "🏠 Main Menu", "callback_data": "menu:main"}],
+                [{"text": "🔙 Back to Account", "callback_data": "menu:account"},
+                 {"text": "🏠 Main Menu", "callback_data": "menu:main"}],
             ])
-            await self.login_reply(
-                chat_id,
+            pair_msg = (
                 "🌐 <b>Pair Pocket Option in Browser</b>\n\n"
                 "Copy the private link below and open it in your chosen compatible browser "
                 "(Yandex, Chrome, Firefox or another browser with Session Linker support). "
@@ -621,19 +621,30 @@ class AutotradeCommands:
                 "Sign in to the intended Demo or Real account and complete pairing with "
                 "the existing G-Bot Session Linker. Then tap Check Status. "
                 "The link expires in 15 minutes; generate a new link if it expires. "
-                "Do not share this link. Connection is not verified until the backend confirms it.",
-                {"inline_keyboard": rows},
+                "Do not share this link. Connection is not verified until the backend confirms it."
             )
+            try:
+                await self.login_reply(chat_id, pair_msg, {"inline_keyboard": rows})
+            except Exception:
+                fallback_rows = [r for r in rows if not any("copy_text" in b for b in r)]
+                await self.login_reply(chat_id, pair_msg, {"inline_keyboard": fallback_rows})
         elif command == "at_pair_status":
             data = await c.balance(uid, fresh=True)
             value = data.get("balance")
             verified = (isinstance(value, (int, float)) and not isinstance(value, bool)
                         and math.isfinite(value) and data.get("fresh") is True and not data.get("error"))
             account = "Real" if data.get("account") == "real" else "Demo"
-            text = (f"✅ {account} connection verified by Pocket Option. Balance: {value:,.2f}."
+            text = (f"✅ {account} connection verified by Pocket Option. Balance: ${value:,.2f}."
                     if verified else f"⚠️ {account} connection is not verified. "
                     "Complete pairing or reconnect, then check again. No trading has been started.")
-            await self.reply(chat_id, text, self.login_markup(uid))
+            markup = {"inline_keyboard": [
+                [{"text": "🔄 Check Again", "callback_data": "at:pair_status"}],
+                [{"text": "🌐 Pair in Browser", "callback_data": "at:pair"},
+                 {"text": "🔑 Connect with SSID", "callback_data": "at:session"}],
+                [{"text": "🔙 Back to Account", "callback_data": "menu:account"},
+                 {"text": "🏠 Main Menu", "callback_data": "menu:main"}],
+            ]}
+            await self.reply(chat_id, text, markup)
         elif command == "at_pair_help":
             diagnostic = ""
             if self.client:

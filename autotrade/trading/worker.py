@@ -1309,7 +1309,14 @@ class UserWorker:
                 self._cooldown[old_symbol] = now + ROTATION_COOLDOWN_SECONDS
                 picked = await scan_and_select_best_asset(
                     broker, rows, payouts, old_symbol, original.min_payout, set(self._cooldown),
-                    buffer=self._market_buffer, allow_payout_fallback=True)
+                    buffer=self._market_buffer, allow_payout_fallback=True,
+                    allow_current=(reason == 'idle'))
+                if picked is not None and picked[0] == old_symbol:
+                    self._rotation_pending = None
+                    self._idle_since = self._clock.monotonic()
+                    if self._wake is not None:
+                        self._wake.set()
+                    return old_symbol
                 if picked is None:
                     self._note('no_eligible_rotation_asset')
                     self._rotation_pending = None

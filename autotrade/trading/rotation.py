@@ -57,6 +57,7 @@ async def scan_and_select_best_asset(
     max_scan: int = 12,
     buffer: CandidateMarketBuffer | None = None,
     allow_payout_fallback: bool = True,
+    allow_current: bool = False,
 ) -> tuple[str, int, int | None] | None:
     """Auto-Select Best Asset scan for rotations using Strategy Compatibility Scoring:
     payout >= 80%, not cooling, not the old asset, scored on recent closed 1-minute candles.
@@ -74,7 +75,7 @@ async def scan_and_select_best_asset(
         for row in rows:
             sym = row.get("symbol")
             raw = payouts.get(sym)
-            if (not isinstance(sym, str) or sym == old or sym in cooling
+            if (not isinstance(sym, str) or (not allow_current and sym == old) or sym in cooling
                     or not row.get("is_active", row.get("is_open", False))
                     or isinstance(raw, bool) or not isinstance(raw, (int, float)) or not floor <= raw <= 100):
                 continue

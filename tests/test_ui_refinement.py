@@ -44,7 +44,7 @@ class RefinementTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_main_menu_has_no_top_level_auto_trading_button(self):
         await self.handler.handle_update(message("/start"))
-        self.assertEqual(buttons(self.last()["markup"]), ["🔀 Choose Asset", "🎯 Auto-Select Best Asset", "📊 Signal Mode", "🤖 Auto-Trade", "💎 Tokens & Packages", "🔗 Connect Account", "⚙️ Settings", "📚 Help Centre", "🛑 Stop Trading"])
+        self.assertEqual(buttons(self.last()["markup"]), ["👤 Account", "📈 Trading", "🎯 Assets & Signals", "💎 Wallet & Referrals", "⚙️ Settings & Help"])
 
     async def test_connected_account_gets_the_trade_amount_picker_not_a_login_prompt(self):
         menu = await self.open_setup()

@@ -141,16 +141,14 @@ class Stage1UXTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Connect Account", text)
         self.assertIn("Help Centre", text)
 
-        # Check inline keyboard structure
+        # Check inline keyboard structure (5 exact categories)
         markup = sent.get("reply_markup", {})
         buttons = [b["text"] for row in markup.get("inline_keyboard", []) for b in row]
-        self.assertIn("📊 Signal Mode", buttons)
-        self.assertIn("🤖 Auto-Trade", buttons)
-        self.assertIn("🔗 Connect Account", buttons)
-        self.assertIn("🎯 Auto-Select Best Asset", buttons)
-        self.assertIn("📚 Help Centre", buttons)
-        self.assertIn("⚙️ Settings", buttons)
-        self.assertIn("🛑 Stop Trading", buttons)
+        self.assertIn("👤 Account", buttons)
+        self.assertIn("📈 Trading", buttons)
+        self.assertIn("🎯 Assets & Signals", buttons)
+        self.assertIn("💎 Wallet & Referrals", buttons)
+        self.assertIn("⚙️ Settings & Help", buttons)
         # Ordinary user must NOT see admin lab button
         self.assertNotIn("🧪 Strategy Laboratory", buttons)
 
