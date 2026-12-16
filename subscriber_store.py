@@ -276,3 +276,31 @@ class SubscriberStore:
 
     def count(self) -> int:
         return sum(item.subscribed for item in self.subscribers.values())
+
+    def ensure_registered(self, chat_id: int) -> bool:
+        """Register a new user if not already known; return whether a new record was added."""
+        chat_id = int(chat_id)
+        if chat_id in self.subscribers:
+            return False
+        now = datetime.now(timezone.utc).isoformat()
+        record = Subscriber(
+            chat_id=chat_id,
+            subscribed=False,
+            plan="free",
+            created_at=now,
+            updated_at=now,
+            selected_asset=None,
+        )
+        self.subscribers[chat_id] = record
+        if self._use_database:
+            try:
+                self._with_retry(lambda: self._upsert(record))
+                return True
+            except Exception as exc:
+                logger.warning(
+                    "Subscriber database write failed (%s); using JSON fallback.",
+                    type(exc).__name__,
+                )
+                self._use_database = False
+        self._write_file()
+        return True

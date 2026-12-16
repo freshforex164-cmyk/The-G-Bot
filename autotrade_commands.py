@@ -96,7 +96,7 @@ def settings_menu_markup() -> dict[str, Any]:
             + row("🛑 Stop Balance (pause at)", "stop_balance", [("Off", "0"), ("$50", "50"), ("$100", "100"), ("$200", "200")])
             + row("📉 Daily stop-loss", "stop_loss", [("Off", "0"), ("$10", "10"), ("$25", "25"), ("$50", "50")])
             + row("🔁 Stake mode", "stake_mode", [("Fixed", "fixed"), ("Martingale x2/x4", "martingale")]))
-    rows.append([{"text": "🏠 Main Menu", "callback_data": "menu:main"}])
+    rows.append([{"text": "🔙 Back", "callback_data": "menu:main"}, {"text": "🏠 Main Menu", "callback_data": "menu:main"}])
     return {"inline_keyboard": rows}
 
 
