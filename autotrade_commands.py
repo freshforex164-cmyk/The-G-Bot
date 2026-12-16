@@ -432,8 +432,34 @@ class AutotradeCommands:
                     balance = float(data["balance"])
             except (AutotradeError, asyncio.TimeoutError):
                 balance = None   # shown as "checked before you start"; Start always reads a fresh balance
-        return {"settings": settings, "mode": mode, "kind": kind, "connected": connected,
-                "sessions": sessions, "balance": balance}
+        stats: dict[str, Any] = {}
+        try:
+            stats = await self.client.stats(uid)
+        except Exception:
+            pass
+        bot_info = stats.get("bot", {}) if isinstance(stats, dict) else {}
+        worker_running = bool(bot_info.get("running", False))
+        order_execution_connected = bool(bot_info.get("execution_connected", False) or (worker_running and connected))
+        market_data_connected = bool(bot_info.get("market_data_connected", True))
+        last_attempt = bot_info.get("last_execution_attempt")
+        last_response = bot_info.get("last_broker_response")
+        last_skip = bot_info.get("last_skip_reason")
+
+        return {
+            "settings": settings,
+            "mode": mode,
+            "kind": kind,
+            "connected": connected,
+            "sessions": sessions,
+            "balance": balance,
+            "worker_running": worker_running,
+            "order_execution_connected": order_execution_connected,
+            "market_data_connected": market_data_connected,
+            "last_execution_attempt": last_attempt,
+            "last_broker_response": last_response,
+            "last_skip_reason": last_skip,
+            "stats": stats,
+        }
 
     async def set_stake(self, uid: int, value: float) -> tuple[dict[str, Any], str]:
         """Save a stake from the picker. Returns (settings, note). The daily stop-loss is raised to the stake
@@ -606,12 +632,13 @@ class AutotradeCommands:
             # Telegram copy_text accepts 1–256 characters; longer links remain selectable.
             if len(link) <= 256:
                 rows.append([{"text": "📋 Copy Link", "copy_text": {"text": link}}])
-            rows.extend([
+            nav_buttons = [
                 [{"text": "🔄 Check Status", "callback_data": "at:pair_status"}],
                 [{"text": "🔑 Connect with SSID", "callback_data": "at:session"}],
                 [{"text": "🔙 Back to Account", "callback_data": "menu:account"},
                  {"text": "🏠 Main Menu", "callback_data": "menu:main"}],
-            ])
+            ]
+            rows.extend(nav_buttons)
             pair_msg = (
                 "🌐 <b>Pair Pocket Option in Browser</b>\n\n"
                 "Copy the private link below and open it in your chosen compatible browser "
@@ -623,11 +650,34 @@ class AutotradeCommands:
                 "The link expires in 15 minutes; generate a new link if it expires. "
                 "Do not share this link. Connection is not verified until the backend confirms it."
             )
+            sent = False
+            # Attempt 1: Full keyboard with Open Pairing Page (URL button) and Copy Link
             try:
                 await self.login_reply(chat_id, pair_msg, {"inline_keyboard": rows})
+                sent = True
             except Exception:
-                fallback_rows = [r for r in rows if not any("copy_text" in b for b in r)]
-                await self.login_reply(chat_id, pair_msg, {"inline_keyboard": fallback_rows})
+                pass
+            # Attempt 2: Without copy_text (incompatible Telegram client versions)
+            if not sent:
+                try:
+                    fallback_no_copy = [r for r in rows if not any("copy_text" in b for b in r)]
+                    await self.login_reply(chat_id, pair_msg, {"inline_keyboard": fallback_no_copy})
+                    sent = True
+                except Exception:
+                    pass
+            # Attempt 3: Pure callback navigation (Telegram strictly rejects URL buttons on raw IP or HTTP)
+            if not sent:
+                try:
+                    await self.login_reply(chat_id, pair_msg, {"inline_keyboard": nav_buttons})
+                    sent = True
+                except Exception:
+                    pass
+            # Attempt 4: Plain HTML message without inline markup if client rejects all keyboards
+            if not sent:
+                try:
+                    await self.reply(chat_id, pair_msg, parse_mode="HTML")
+                except Exception:
+                    pass
         elif command == "at_pair_status":
             data = await c.balance(uid, fresh=True)
             value = data.get("balance")

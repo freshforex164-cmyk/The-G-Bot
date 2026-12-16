@@ -174,14 +174,15 @@ class PaystackPaymentProvider(PaymentProvider):
         if not secret:
             raise ProviderUnavailableError("No Paystack signing secret configured to verify webhooks")
 
-        # Handle modern timestamped signature format: t=<timestamp>,v1=<sig> or t=<timestamp>,signature=<sig>
-        # or legacy simple hex digest
+        # Handle modern timestamped signature format: t=<timestamp>,v1=<sig> (supports multiple v1 and key id)
+        # as well as legacy simple hex digest (X-Paystack-Signature)
         is_valid = False
-        if "t=" in sig_header and (",v1=" in sig_header or ",signature=" in sig_header):
-            parts = dict(item.split("=", 1) for item in sig_header.split(",") if "=" in item)
-            ts_str = parts.get("t", "")
-            target_sig = parts.get("v1") or parts.get("signature", "")
-            if ts_str and target_sig:
+        if "t=" in sig_header and ("v1=" in sig_header or "signature=" in sig_header):
+            items = [item.strip().split("=", 1) for item in sig_header.split(",") if "=" in item]
+            ts_str = next((val for k, val in items if k == "t"), "")
+            target_sigs = [val for k, val in items if k in ("v1", "signature")]
+            key_id = next((val for k, val in items if k == "id"), None)
+            if ts_str and target_sigs:
                 try:
                     ts = float(ts_str)
                     now = self._clock()
@@ -191,14 +192,14 @@ class PaystackPaymentProvider(PaymentProvider):
                 except ValueError:
                     raise InvalidWebhookSignatureError("Invalid webhook timestamp format")
 
-                # Verify HMAC-SHA512 over f"{ts}.{raw_body.decode('utf-8', errors='replace')}"
+                # Verify HMAC-SHA512 over f"{ts_str}.".encode("utf-8") + raw_body
                 signed_payload = f"{ts_str}.".encode("utf-8") + raw_body
                 expected_sig = hmac.new(secret.encode("utf-8"), signed_payload, hashlib.sha512).hexdigest()
-                is_valid = hmac.compare_digest(expected_sig, target_sig)
+                is_valid = any(hmac.compare_digest(expected_sig, target) for target in target_sigs)
                 if not is_valid:
                     # Fallback check against raw payload without timestamp prefix
                     raw_expected = hmac.new(secret.encode("utf-8"), raw_body, hashlib.sha512).hexdigest()
-                    is_valid = hmac.compare_digest(raw_expected, target_sig)
+                    is_valid = any(hmac.compare_digest(raw_expected, target) for target in target_sigs)
         else:
             # Standard Paystack HMAC-SHA512 of raw request body
             expected_sig = hmac.new(secret.encode("utf-8"), raw_body, hashlib.sha512).hexdigest()

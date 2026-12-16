@@ -225,6 +225,9 @@ class UserWorker:
         self._low_payout_count: int = 0
         self._low_payout_since: float | None = None
         self._alerted_reason: str | None = None       # actionable skip already told to the user
+        self.last_execution_attempt: str | None = None
+        self.last_broker_response: str | None = None
+        self.last_execution_asset: str | None = None
 
     # -- control ------------------------------------------------------------------------------
 
@@ -402,7 +405,12 @@ class UserWorker:
                 "last_route": self.last_route, "stake_step": self.stakes.step,
                 "win_streak": self.stakes.win_streak, "skipped": dict(self.skipped),
                 "sequence": dict(self._sequence) if self._sequence else None,
-                "intelligence": dict(self.last_intelligence)}
+                "intelligence": dict(self.last_intelligence),
+                "last_execution_attempt": self.last_execution_attempt,
+                "last_broker_response": self.last_broker_response,
+                "last_execution_asset": self.last_execution_asset,
+                "execution_connected": bool(self._broker is not None and self.status == WorkerStatus.RUNNING),
+                "market_data_connected": bool(self._feed is not None)}
 
     @property
     def follows_signals(self) -> bool:
@@ -809,7 +817,7 @@ class UserWorker:
             if self._rotation_pending or s != self.settings:
                 self._note('asset_rotation_pending')
                 return
-            if self._selected_asset and d.asset != self._selected_asset:
+            if not pushed and self._selected_asset and d.asset != self._selected_asset:
                 self._note('inactive_asset')
                 return
             recovery = d.meta.get("martingale_recovery") is True
@@ -1102,21 +1110,27 @@ class UserWorker:
             shadow_id = shadow_rec.id
 
         t_order_submit = self._clock.monotonic()
+        self.last_execution_attempt = self._clock.utcnow().isoformat()
+        self.last_execution_asset = d.asset
         try:
             trade_id = await broker.place(d.asset, executed_direction, stake, expiry)
+            self.last_broker_response = f"Order accepted (ID: {trade_id[:16]})"
         except BrokerError as exc:
+            self.last_broker_response = f"Broker rejected: {str(exc)[:64]}"
             await self._repo.update_trade(self.user_id, ref, status="failed", error=str(exc)[:200])
             self._alert(failed_text(asset=name, direction=d.direction, setup=d.reason or ""))
             if reservation and reservation.status == "pending":
                 await self._token_service.release_reservation(sequence_id, reason=f"broker_rejected: {exc}")
             return
         except (Disconnected, RateLimited) as exc:
+            self.last_broker_response = f"Connection error: {type(exc).__name__}"
             # The broker may have accepted the order: never retry, flag for review.
             await self._repo.update_trade(self.user_id, ref, status="unknown", error=type(exc).__name__)
             if reservation and reservation.status == "pending":
                 await self._token_service.reconcile_submission(sequence_id, outcome="uncertain", reason=type(exc).__name__)
             raise
         except SessionExpired as exc:
+            self.last_broker_response = "Session expired"
             await self._repo.update_trade(self.user_id, ref, status="failed", error="session rejected")
             if reservation and reservation.status == "pending":
                 await self._token_service.release_reservation(sequence_id, reason="session_expired")
@@ -1293,6 +1307,7 @@ class UserWorker:
         """Read once, persist once, then announce success."""
         async with self._execution_lock:
             if self._stop.is_set() or self._trackers or self.sequence_protected:
+                self._rotation_pending = None
                 return None
             self._rotation_retry_at = self._clock.monotonic() + 10
             original = self.settings

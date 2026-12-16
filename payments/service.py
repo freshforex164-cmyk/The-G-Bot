@@ -136,6 +136,15 @@ class PaymentService:
             logger.warning("Received charge.success for unknown reference: %s", reference)
             return
 
+        # Currency validation
+        paid_currency = str(provider_data.get("currency") or "").upper()
+        if paid_currency and tx.currency and paid_currency != tx.currency.upper():
+            logger.error("Currency mismatch for %s: expected %s, got %s", reference, tx.currency, paid_currency)
+            tx.status = PaymentStatus.FAILED
+            tx.meta["failure_reason"] = "currency_mismatch"
+            await self.repo.update_transaction(tx)
+            return
+
         # Amount validation: compare in subunits or float
         paid_amount_kobo = provider_data.get("amount")
         if paid_amount_kobo is not None:

@@ -63,6 +63,7 @@ MENU_PARENTS: dict[str, str] = {
     "at_step:confirm": "at_step:mode",
     "at_step:review": "at_step:mode",
 }
+SUPPORT_TELEGRAM_URL = os.environ.get("SUPPORT_TELEGRAM_URL", "").strip() or "https://t.me/Goodness_Forex1"
 WELCOME_TEXT = "<b>G-Bot · Goodness AI Trader</b>\nClosed 1-minute price-action signals. Choose your next action."
 logger = logging.getLogger("gbot.navigation")
 HELP_TEXT = ("<b>Support / Help</b>\n"
@@ -876,19 +877,30 @@ class TelegramCommandHandler(core.TelegramCommandHandler):
                 except Exception:
                     pass
             kind = str(state.get("kind", "demo")).title()
-            connected = bool(state.get("connected", False))
+            authenticated = bool(state.get("connected", False))
+            is_running = bool(state.get("worker_running", is_auto))
+            order_exec_conn = bool(state.get("order_execution_connected", False))
+            market_data_conn = bool(state.get("market_data_connected", True))
             settings = state.get("settings", {})
             stake = float(settings.get("stake", 1.0))
             smode = str(settings.get("stake_mode", "fixed")).title()
+            last_attempt = state.get("last_execution_attempt") or "None yet"
+            last_resp = state.get("last_broker_response") or "Standby"
+
             text = (
                 "📋 <b>Active Trading Status</b>\n\n"
+                f"• <b>Account Mode:</b> {kind}\n"
+                f"• <b>Account Authenticated:</b> {'Verified ✅' if authenticated else 'Unverified ⚠️'}\n"
+                f"• <b>Market Data:</b> {'Connected 🟢' if market_data_conn else 'Standby ⚪'}\n"
+                f"• <b>Order Execution:</b> {'Connected 🟢' if order_exec_conn else 'Disconnected ⚠️'}\n"
+                f"• <b>Worker Engine:</b> {'Running 🟢' if is_running else 'Stopped ⚪'}\n"
                 f"• <b>Trading State:</b> {'Active 🟢' if is_auto else 'Idle ⚪'}\n"
-                f"• <b>Account:</b> {kind} ({'Connected ✅' if connected else 'Not Connected ⚠️'})\n"
                 f"• <b>Trading Mode:</b> {smode}\n"
                 f"• <b>Current Instrument:</b> {asset_name}\n"
                 f"• <b>Base Stake:</b> ${stake:,.2f}\n"
-                f"• <b>Execution Engine:</b> {'Running' if is_auto else 'Standby'}\n\n"
-                "<i>Real-time status read directly from the G-Bot backend.</i>"
+                f"• <b>Last Execution Attempt:</b> {last_attempt}\n"
+                f"• <b>Last Broker Response:</b> {last_resp}\n\n"
+                "<i>Real-time diagnostics read directly from the G-Bot backend.</i>"
             )
             markup = keyboard(
                 [("🔄 Refresh Status", "menu:trading:status"), ("🛑 Stop Trading", "signals:stop")],
@@ -986,7 +998,7 @@ class TelegramCommandHandler(core.TelegramCommandHandler):
             )
             markup = keyboard(
                 [("⚙️ Trading Preferences", "menu:settings"), ("👤 Account Settings", "menu:account")],
-                [("📚 Help Centre", "menu:help"), ("💬 Contact Support", "url:https://t.me/Goodness_Forex1")],
+                [("📚 Help Centre", "menu:help"), ("💬 Contact Support", f"url:{SUPPORT_TELEGRAM_URL}")],
                 [("🔙 Back to Main Menu", "menu:main")]
             )
             await self._render_menu(chat_id, text, markup)
@@ -1105,7 +1117,7 @@ class TelegramCommandHandler(core.TelegramCommandHandler):
                 "👉 <b>@Goodness_Forex1</b>"
             )
             markup = keyboard(
-                [("💬 Contact Support", "url:https://t.me/Goodness_Forex1")],
+                [("💬 Contact Support", f"url:{SUPPORT_TELEGRAM_URL}")],
                 [("🔙 Back to Packages", "menu:tokens:packages"), ("🏠 Main Menu", "menu:main")]
             )
             await self._render_menu(chat_id, text, markup)
@@ -1172,7 +1184,7 @@ class TelegramCommandHandler(core.TelegramCommandHandler):
                     "If you were charged, please contact official support with your reference for manual reconciliation."
                 )
                 markup = keyboard(
-                    [("💬 Contact Support", "url:https://t.me/Goodness_Forex1")],
+                    [("💬 Contact Support", f"url:{SUPPORT_TELEGRAM_URL}")],
                     [("📦 Try Another Package", "menu:tokens:packages"), ("🏠 Main Menu", "menu:main")]
                 )
                 await self._render_menu(chat_id, text, markup)
