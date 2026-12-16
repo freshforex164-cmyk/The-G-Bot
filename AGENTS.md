@@ -26,3 +26,5 @@
 - Keep the pairing extension isolated in `extension/` and serve its ZIP through the VPS API; validate pairing JWTs before reusing the encrypted per-account session vault, without changing scanner or trading rules.
 
 - Register WebSocket hooks declaratively in the MAIN world at document_start across all Pocket Option broker mirrors; parse Engine.IO auth payloads strictly to isolate Demo and Real sessions without secret leaks.
+
+- Evaluate trade opportunities and Martingale recoveries deterministically in-memory using TSE and MSA before Risk Guard; suppress invalidated signals and abort deteriorated recovery sequences without modifying strategy entry rules or risk limits.

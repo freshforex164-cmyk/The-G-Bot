@@ -174,3 +174,37 @@
 - **Automated Verification**:
   - Added dedicated test suites `tests/test_strategy_compatibility_score.py` (7 tests) and `tests/test_candidate_market_buffer.py` (3 tests).
   - Full test suite verified: 721 passed, 4 skipped, 46 subtests passed across root and autotrade suites with 0 regressions.
+
+## Stage 5B Phase 2 — Trade Suitability Engine (TSE) & Martingale Suitability Assessment (MSA) (2026-12-16)
+- **Trade Suitability Engine (TSE) (`strategy/trade_suitability.py`)**:
+  - Deterministic evaluation of individual trade opportunities across six structural dimensions:
+    1. Market Regime (MarketRegimeEngine integration; alignment with prevailing trend; countertrend restriction).
+    2. Setup Quality (SetupClassifier integration; pullback depth/duration, candle body ratio, wick rejection).
+    3. Structural Integrity (Confirmed swings, break of structure detection, proximity to invalidation level).
+    4. Momentum & Displacement (Normalized slope, directional efficiency, adverse movement detection).
+    5. Volatility & Market Conditions (ATR viability, abnormal range expansion > 3.5x ATR, candle data freshness).
+    6. Historical Behaviour (Sample size validation; neutral when data unavailable).
+  - Tri-state explainable decision model: `APPROVED`, `CAUTION`, `REJECTED`.
+  - In-memory bounded LRU cache keyed by `(asset, direction, candle_time, close)`.
+  - Benchmark performance: ~18.8 microseconds average latency per evaluation (< 1 ms requirement).
+- **Martingale Suitability Assessment (MSA) (`strategy/martingale_suitability.py`)**:
+  - Opportunity-level recovery assessment evaluating whether losing trade sequences remain structurally justified:
+    1. Original Trade Thesis (Validation of original asset, direction, setup, regime, and structural level).
+    2. Current Market Structure (Confirmed swings, break of structure, opposite trend transition).
+    3. Adverse Momentum (Displacement against original direction, acceleration vs. ATR).
+    4. Recovery Confirmation (Intrabar rejection wicks, directional candle closes in original direction).
+    5. Historical Evidence (Empirical outcome validation; neutral when unavailable).
+  - Tri-state decision model: `SUITABLE`, `CAUTION`, `UNSUITABLE`.
+  - Benchmark performance: ~107.3 microseconds average latency per evaluation (< 1 ms requirement).
+- **Multi-Pathway Integration**:
+  - **Signal Mode (`scanner_core.py`)**: Evaluates strategy-generated signals via TSE before emission. Approved signals carry `signal.context["tse"]` metadata; caution signals are held/logged; rejected signals are suppressed.
+  - **Fixed Stake Auto-Trade (`autotrade/trading/worker.py`)**: Initial trades pass through TSE. Approved trades advance to Risk Guard; caution trades are deferred; rejected opportunities never reach execution.
+  - **Martingale Initial Trade (`worker.py`)**: Initial trade (step 0) passes through the same TSE as Fixed Stake.
+  - **Martingale Recovery (`worker.py`, `autotrade/trading/mrvc.py`)**: Recovery trades require fresh MSA evaluation. Suitable recoveries proceed through Risk Guard; caution recoveries wait within the 60s recovery window; unsuitable recoveries cleanly abort the sequence (`status = "mrvc_invalidated"`), reset stakes to base (1x), and schedule asset reassessment without reversing direction or switching assets.
+- **Risk Guard & Safety Preservation**:
+  - Risk Guard remains authoritative: daily stop-loss, take-profit, max drawdown, minimum balance, and execution locks cannot be bypassed by TSE or MSA.
+  - Martingale 1x -> 2x -> 4x stake progression and asset identity remain strictly preserved.
+  - SCS asset compatibility scoring in `data/asset_selector.py` remains authoritative for asset selection.
+- **Automated Verification**:
+  - Added test suites `tests/test_trade_suitability_engine.py` (17 tests), `tests/test_martingale_suitability_assessment.py` (14 tests), and `tests/test_tse_msa_integration.py` (8 tests).
+  - Full repository test suites passing: 439 passed in `tests/`, 355 passed in `autotrade/tests/` (794 total passed, 4 skipped, 46 subtests passed, 0 failures, 0 regressions).

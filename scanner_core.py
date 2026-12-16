@@ -17,6 +17,7 @@ from data.candles import Candle, CandleBuilder, CandleDataError, _normalize_brok
 from market_assets import CATALOG_BY_ID, MarketAsset, match_runtime_assets
 from strategy.model import Signal
 from strategy.price_action import PriceActionStrategy
+from strategy.trade_suitability import TradeSuitabilityEngine, TSEDecision
 from strategy.settings import STRATEGY_SETTINGS
 from subscriber_store import SubscriberStore
 
@@ -65,6 +66,7 @@ class SignalScanner:
         self.asset_matches: dict[str, MarketAsset] = {}
         self.pairs: dict[str, PairScanState] = {}
         self.recommendations = RecommendationCache()
+        self.tse = TradeSuitabilityEngine()
         self.signals: dict[str, Signal] = {}
         self.unmatched_catalog_names: list[str] = []
         self._last_payouts: dict[str, float] = {}
@@ -499,14 +501,23 @@ class SignalScanner:
                     payout=None,
                 )
                 if signal is not None:
-                    signal.pre_close = False
-                    signal.candle_time = closed.time
-                    state.signaled_candle_times.add(closed.time)
-                    if len(state.signaled_candle_times) > 100:
-                        state.signaled_candle_times = set(sorted(state.signaled_candle_times)[-50:])
-                    self._spawn(
-                        self._publish_with_live_payout(signal), f"signal-{symbol}"
-                    )
+                    # Trade Suitability Engine (TSE) evaluation
+                    closed_candles = tuple(state.candles.closed)
+                    tse_res = self.tse.evaluate(closed_candles, signal.direction, asset=symbol, now=time.time())
+                    if tse_res.is_approved:
+                        signal.context["tse"] = tse_res.to_dict()
+                        signal.pre_close = False
+                        signal.candle_time = closed.time
+                        state.signaled_candle_times.add(closed.time)
+                        if len(state.signaled_candle_times) > 100:
+                            state.signaled_candle_times = set(sorted(state.signaled_candle_times)[-50:])
+                        self._spawn(
+                            self._publish_with_live_payout(signal), f"signal-{symbol}"
+                        )
+                    elif tse_res.is_caution:
+                        logger.info("Signal %s on %s held for CAUTION: %s", signal.setup, symbol, tse_res.explanation)
+                    else:
+                        logger.info("Signal %s on %s suppressed by TSE: %s", signal.setup, symbol, tse_res.explanation)
         elif not self._paused:
             # 5-second pre-close evaluation for Signal mode (timeframe - 5s mark)
             forming = state.candles.forming_candle

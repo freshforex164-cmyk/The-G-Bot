@@ -29,6 +29,8 @@ from .router import display_asset_name, route
 from .rotation import scan_and_select_best_asset, select_open_asset
 from .strategy import STRATEGIES, MultiAssetStrategy, Strategy
 from .mrvc import MRVCDecision, validate_recovery_thesis
+from strategy.trade_suitability import TradeSuitabilityEngine, TSEDecision
+from strategy.martingale_suitability import MSADecision
 from .reselection import evaluate_assets, ready_history, SWITCH_COOLDOWN_SECONDS
 from .preparation import CandidateMarketBuffer
 from data.candles import Candle, CandleBuilder
@@ -167,6 +169,7 @@ class UserWorker:
         self._selection_after = None
         self._warm_history: dict = {}
         self._market_buffer = CandidateMarketBuffer()
+        self._tse = TradeSuitabilityEngine()
         self._intelligence_task: asyncio.Task | None = None
         self._intelligence_lock = asyncio.Lock()
         self.last_intelligence: dict = {}
@@ -781,7 +784,7 @@ class UserWorker:
                 if d.meta.get("sequence_id") != self._sequence["id"] or d.asset != self._sequence["asset"]:
                     self._note("sequence_identity_mismatch")
                     return
-                approved_at = d.meta.get("mrvc_approved_at")
+                approved_at = d.meta.get("mrvc_approved_at") or d.meta.get("msa_approved_at")
                 if approved_at is None or self._clock.utcnow().timestamp() - approved_at >= 60:
                     self._note("mrvc_approval_stale")
                     return
@@ -790,6 +793,35 @@ class UserWorker:
                 self._note("martingale_in_progress")
                 return
             if not recovery:
+                # Trade Suitability Engine (TSE) evaluation for initial trades
+                tse_dict = d.meta.get("tse") or (d.meta.get("original_context") or {}).get("tse")
+                if tse_dict:
+                    decision_val = tse_dict.get("decision")
+                    if decision_val == "REJECTED":
+                        self._note("tse_rejected")
+                        self._alert_skip(d, f"tse_rejected: {tse_dict.get('explanation', '')}")
+                        return
+                    elif decision_val == "CAUTION":
+                        self._note("tse_caution")
+                        self._alert_skip(d, f"tse_caution: {tse_dict.get('explanation', '')}")
+                        return
+                elif callable(getattr(broker, "candle_history", None)):
+                    try:
+                        raw = await asyncio.wait_for(broker.candle_history(d.asset, 60, 60 * 35), timeout=2.5)
+                        readiness = ready_history(raw, self._clock.utcnow().timestamp())
+                        if readiness.ready:
+                            tse_res = self._tse.evaluate(readiness.candles, d.direction, asset=d.asset, now=self._clock.utcnow().timestamp())
+                            self.last_intelligence["tse"] = tse_res.to_dict()
+                            if tse_res.is_rejected:
+                                self._note("tse_rejected")
+                                self._alert_skip(d, f"tse_rejected: {tse_res.explanation}")
+                                return
+                            elif tse_res.is_caution:
+                                self._note("tse_caution")
+                                self._alert_skip(d, f"tse_caution: {tse_res.explanation}")
+                                return
+                    except Exception:
+                        pass
                 self.stakes.step = 0
 
             # Experiment limit and mode verification
@@ -1350,6 +1382,8 @@ class UserWorker:
                 "asset": recover.asset,
                 "at": now,
             }
+            if getattr(mrvc_result, "msa", None) is not None:
+                self.last_intelligence["msa"] = mrvc_result.msa.to_dict()
 
             if mrvc_result.decision == MRVCDecision.INVALIDATED:
                 log.info("MRVC invalidated recovery for user %s on %s: %s", self.user_id, recover.asset, mrvc_result.reason)
@@ -1371,6 +1405,7 @@ class UserWorker:
                 return
 
         recover.meta["mrvc_approved_at"] = now
+        recover.meta["msa_approved_at"] = now
         if self._sequence:
             recover.meta["sequence_id"] = self._sequence["id"]
         self._recovery_pending = None
