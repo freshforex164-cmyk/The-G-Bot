@@ -51,6 +51,9 @@ MENU_PARENTS: dict[str, str] = {
     "at_step:stake": "at_step:account",
     "at_step:mode": "at_step:stake",
     "at_step:review": "at_step:mode",
+    "tokens": "main",
+    "tokens:packages": "tokens",
+    "tokens:history": "tokens",
 }
 WELCOME_TEXT = "<b>G-Bot · Goodness AI Trader</b>\nClosed 1-minute price-action signals. Choose your next action."
 logger = logging.getLogger("gbot.navigation")
@@ -155,17 +158,38 @@ class TelegramBotClient(core.TelegramBotClient):
 
 
 class TelegramCommandHandler(core.TelegramCommandHandler):
-    def __init__(self, *args, **kwargs):
+    def __init__(self, *args, token_service: Any = None, **kwargs):
         super().__init__(*args, **kwargs)
         self.admin_ids = configured_admin_ids(self.admin_id)
         self._photo_menus: set[int] = set()
         self._menu_context: dict[int, str] = {}
         self._last_incoming_message_id: dict[int, int] = {}
+        self._token_service = token_service
+
+    @property
+    def token_service(self) -> Any:
+        if getattr(self, "_token_service", None) is None:
+            try:
+                from tokens.service import TokenService
+                from tokens.repository import PostgresTokenRepository, InMemoryTokenRepository
+                import os
+                db_url = os.environ.get("DATABASE_URL", "").strip()
+                if db_url and hasattr(getattr(self, "subscribers", None), "_pool"):
+                    repo = PostgresTokenRepository(self.subscribers._pool)
+                else:
+                    repo = InMemoryTokenRepository()
+                self._token_service = TokenService(repo)
+            except Exception:
+                from tokens.service import TokenService
+                from tokens.repository import InMemoryTokenRepository
+                self._token_service = TokenService(InMemoryTokenRepository())
+        return self._token_service
 
     def _main_keyboard(self, chat_id: int | None = None, sender_id: int | None = None):
         rows = [
             [("🔀 Choose Asset", "menu:assets"), ("🎯 Auto-Select Best Asset", "menu:autoselect")],
             [("📊 Signal Mode", "menu:signals"), ("🤖 Auto-Trade", "menu:autotrade")],
+            [("💎 Tokens & Packages", "menu:tokens")],
             [("🔗 Connect Account", "menu:connect"), ("⚙️ Settings", "menu:settings")],
             [("📚 Help Centre", "menu:help"), ("🛑 Stop Trading", "signals:stop")],
         ]
@@ -606,6 +630,160 @@ class TelegramCommandHandler(core.TelegramCommandHandler):
             await self._dispatch("at_live", chat_id, sender_id=sender_id, args="confirm")
         elif target in ALL_COMMANDS - ADMIN_ONLY_COMMANDS:
             await self._dispatch(target, chat_id, sender_id=sender_id)
+        elif target == "tokens":
+            await self._show_token_centre(chat_id, sender_id)
+        elif target == "tokens:packages":
+            await self._show_token_packages(chat_id, sender_id)
+        elif target == "tokens:history" or target.startswith("tokens:history:"):
+            page = 0
+            if target.startswith("tokens:history:"):
+                try:
+                    page = max(0, int(target.split(":")[-1]))
+                except ValueError:
+                    page = 0
+            await self._show_token_history(chat_id, sender_id, page=page)
+
+    async def _show_token_centre(self, chat_id: int, sender_id: int | None) -> None:
+        from tokens.admin import is_admin_telegram_id
+        uid = sender_id or chat_id
+        uid_str = f"tg:{uid}"
+        is_admin = is_admin_telegram_id(uid)
+
+        try:
+            bal = await self.token_service.get_balance(uid_str)
+            cfg = getattr(self.token_service, "config", None)
+            fixed_cost = getattr(cfg, "fixed_stake_cost", 10)
+            martingale_cost = getattr(cfg, "martingale_sequence_cost", 10)
+
+            admin_badge = "♾️ <b>Administrator Access — Unlimited</b>\n\n" if is_admin else ""
+            total_display = f"{bal.total_available} (Unlimited Access)" if is_admin else str(bal.total_available)
+
+            text = (
+                "💎 <b>G BOT TOKEN CENTRE</b>\n\n"
+                f"{admin_badge}"
+                f"🆓 <b>Daily Free Tokens:</b> {bal.daily_free}\n"
+                f"💰 <b>Purchased Tokens:</b> {bal.purchased}\n"
+                f"🎁 <b>Referral Tokens:</b> {bal.referral}\n"
+                "━━━━━━━━━━━━━━━━\n"
+                f"<b>Total Available:</b> {total_display}\n\n"
+                "<b>Real Auto-Trade Costs:</b>\n"
+                f"• Fixed Stake: {fixed_cost} tokens\n"
+                f"• Martingale Sequence: {martingale_cost} tokens\n"
+                "• Daily Reset: Midnight Nigeria Time.\n\n"
+                "💡 <i>Daily free tokens expire at midnight. Purchased & referral tokens never expire.</i>"
+            )
+            markup = keyboard(
+                [("📦 Buy Token Packages", "menu:tokens:packages"), ("📜 Transaction History", "menu:tokens:history")],
+                [("🔄 Refresh Balance", "menu:tokens"), ("🏠 Main Menu", "menu:main")],
+            )
+        except Exception as exc:
+            logger.error("Failed to retrieve token balance for %s: %s", uid_str, exc)
+            text = (
+                "💎 <b>G BOT TOKEN CENTRE</b>\n\n"
+                "⚠️ <i>Unable to retrieve token balance at this moment. Please try again shortly.</i>"
+            )
+            markup = keyboard(
+                [("🔄 Try Again", "menu:tokens"), ("🏠 Main Menu", "menu:main")]
+            )
+
+        await self._render_menu(chat_id, text, markup)
+
+    async def _show_token_packages(self, chat_id: int, sender_id: int | None) -> None:
+        from tokens.packages import format_packages_text
+        text = format_packages_text()
+        markup = keyboard(
+            [("💎 Token Centre", "menu:tokens"), ("🏠 Main Menu", "menu:main")]
+        )
+        await self._render_menu(chat_id, text, markup)
+
+    async def _show_token_history(self, chat_id: int, sender_id: int | None, page: int = 0) -> None:
+        from tokens.models import TransactionType
+        uid = sender_id or chat_id
+        uid_str = f"tg:{uid}"
+        page_size = 5
+        offset = page * page_size
+
+        try:
+            entries = await self.token_service.get_transaction_history(uid_str, limit=page_size + 1, offset=offset)
+            has_next = len(entries) > page_size
+            page_entries = entries[:page_size]
+
+            type_labels = {
+                TransactionType.DAILY_GRANT: "🆓 Daily Free Allowance",
+                TransactionType.DAILY_EXPIRY: "⏰ Daily Allowance Expired",
+                TransactionType.RESERVATION_CREATED: "🔒 Auto-Trade Sequence Reserved",
+                TransactionType.RESERVATION_FINALIZED: "✅ Auto-Trade Sequence Finalized",
+                TransactionType.RESERVATION_RELEASED: "🔓 Sequence Reservation Released",
+                TransactionType.PURCHASE_CREDIT: "💰 Token Package Purchase",
+                TransactionType.REFERRAL_CREDIT: "🎁 Referral Reward Credit",
+                TransactionType.REFUND: "↩️ Token Refund",
+                TransactionType.REVERSAL: "🔄 Token Reversal",
+                TransactionType.ADMIN_ADJUSTMENT: "🛠️ Administrative Adjustment",
+            }
+
+            source_names = {
+                "daily_free": "Daily Free",
+                "purchased": "Purchased",
+                "referral": "Referral",
+                "mixed": "Mixed",
+            }
+
+            lines = [
+                "📜 <b>TOKEN TRANSACTION HISTORY</b>",
+                f"<i>Page {page + 1}</i>\n",
+            ]
+
+            if not page_entries:
+                lines.append("<i>No transactions recorded yet. Your token transactions will appear here.</i>")
+            else:
+                for entry in page_entries:
+                    desc = type_labels.get(entry.transaction_type, entry.transaction_type.replace("_", " ").title())
+                    dt_str = entry.created_at.strftime("%Y-%m-%d %H:%M UTC") if entry.created_at else ""
+                    source_str = source_names.get(entry.token_source, entry.token_source.title())
+
+                    total_delta = entry.daily_free_delta + entry.purchased_delta + entry.referral_delta
+                    if total_delta > 0:
+                        amt_str = f"+{total_delta} tokens"
+                    elif total_delta < 0:
+                        amt_str = f"{total_delta} tokens"
+                    else:
+                        amt_str = f"{entry.amount} tokens"
+
+                    item_lines = [
+                        f"• <b>{desc}</b>",
+                        f"  Amount: <code>{amt_str}</code> ({source_str})",
+                        f"  Time: {dt_str}",
+                    ]
+                    if entry.sequence_id:
+                        short_seq = entry.sequence_id[:8] + "..." if len(entry.sequence_id) > 12 else entry.sequence_id
+                        item_lines.append(f"  Sequence: <code>{short_seq}</code>")
+                    lines.append("\n".join(item_lines) + "\n")
+
+            text = "\n".join(lines).strip()
+
+            nav_buttons = []
+            if page > 0:
+                nav_buttons.append(("⬅️ Previous", f"menu:tokens:history:{page - 1}"))
+            if has_next:
+                nav_buttons.append(("Next ➡️", f"menu:tokens:history:{page + 1}"))
+
+            rows = []
+            if nav_buttons:
+                rows.append(nav_buttons)
+            rows.append([("💎 Token Centre", "menu:tokens"), ("🏠 Main Menu", "menu:main")])
+            markup = keyboard(*rows)
+        except Exception as exc:
+            logger.error("Failed to retrieve transaction history for %s: %s", uid_str, exc)
+            text = (
+                "📜 <b>TOKEN TRANSACTION HISTORY</b>\n\n"
+                "⚠️ <i>Unable to load transaction history at this moment. Please try again shortly.</i>"
+            )
+            markup = keyboard(
+                [("🔄 Try Again", f"menu:tokens:history:{page}"), ("💎 Token Centre", "menu:tokens")]
+            )
+
+        await self._render_menu(chat_id, text, markup)
+
     async def _render_autotrade_step(self, chat_id: int, step: str, sender_id: int | None, notice: str = "") -> None:
         self._menu_context[chat_id] = f"at_step:{step}"
         name = self._selected_name(chat_id) or "Unknown Asset"

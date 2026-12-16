@@ -915,7 +915,9 @@ class UserWorker:
             return
 
         effective = self._effective_settings(s)
-        needs_token = is_real and not recovery
+        from tokens.admin import is_admin_telegram_id
+        is_admin = is_admin_telegram_id(self.user_id)
+        needs_token = is_real and not recovery and not is_admin
         sequence_id = d.meta.get("sequence_id") or uuid.uuid4().hex
         d.meta["sequence_id"] = sequence_id
 
