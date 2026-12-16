@@ -916,6 +916,8 @@ class TelegramCommandHandler:
                              "at:demo": ("at_demo", ""), "at:live": ("at_live", ""),
                              "at:liveconfirm": ("at_live", "confirm"),
                              "at:login": ("at_login", ""),
+                             "at:pair": ("at_pair", ""),
+                             "at:pair_status": ("at_pair_status", ""),
                              "at:pair_help": ("at_pair_help", ""),
                              "at:session": ("at_session", ""),
                              "at:session:demo": ("at_session", "demo"),

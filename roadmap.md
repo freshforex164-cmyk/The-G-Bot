@@ -63,3 +63,11 @@ Strategy/filter changes are outside this UI-only request.
 - [x] Implement original-thesis MRVC and protected unresolved recovery lifecycle.
 - [x] Coordinate user/laboratory configuration changes and diagnostics.
 - [x] Run full pytest and commit tested changes to GitHub main using REST; no VPS deployment.
+
+## System-wide restoration (current request)
+- [ ] Phase 0: dependency audit and delivery report.
+- [ ] Phase 1: private pairing link, selectable/copy fallback, callback/status verification; offline regression tests and incremental push.
+- [ ] Phases 2–4: converge manual, settlement and inactivity selection; synchronized state, freshness, concurrency tests.
+- [ ] Phases 5–7: central persistent ledger audit; verified Stars and activation-based referrals, configurable terms.
+- [ ] Phases 8–9: full offline suites and safe integration coverage.
+- [ ] Live Telegram/browser/broker/PostgreSQL verification requires external integration access; never live funds.

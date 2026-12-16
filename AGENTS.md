@@ -28,3 +28,5 @@
 - Register WebSocket hooks declaratively in the MAIN world at document_start across all Pocket Option broker mirrors; parse Engine.IO auth payloads strictly to isolate Demo and Real sessions without secret leaks.
 
 - Evaluate trade opportunities and Martingale recoveries deterministically in-memory using TSE and MSA before Risk Guard; suppress invalidated signals and abort deteriorated recovery sequences without modifying strategy entry rules or risk limits.
+
+- Route pairing through a private Telegram action with a selectable expiring URL; verify fresh broker balance before reporting connection success, because vault presence alone is not verification.

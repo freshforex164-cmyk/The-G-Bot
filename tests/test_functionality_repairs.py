@@ -157,8 +157,7 @@ class BrowserPairingAndNavigationTests(unittest.IsolatedAsyncioTestCase):
 
         buttons = [b for row in markup["inline_keyboard"] for b in row]
         pair_btn = next(b for b in buttons if "Pair in Browser" in b["text"])
-        self.assertEqual(pair_btn.get("url"), "https://bot.example.com/pair#t=secret123")
-        self.assertNotIn("callback_data", pair_btn)
+        self.assertEqual(pair_btn.get("callback_data"), "at:pair")
 
     async def test_unconnected_account_step_renders_valid_dict_buttons(self):
         """Unconnected setup step renders properly formatted inline keyboard dicts, avoiding tuple crashes."""

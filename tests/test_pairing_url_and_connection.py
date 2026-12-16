@@ -56,7 +56,7 @@ class PairingUrlAndConnectionTests(unittest.IsolatedAsyncioTestCase):
         buttons_public = [b for row in markup_public["inline_keyboard"] for b in row]
         pair_btn_public = next((b for b in buttons_public if "Pair in Browser" in b.get("text", "")), None)
         self.assertIsNotNone(pair_btn_public)
-        self.assertTrue(pair_btn_public.get("url", "").startswith("https://bot.example.com/pair#t="))
+        self.assertEqual(pair_btn_public.get("callback_data"), "at:pair")
 
     async def test_pair_help_command_renders_clear_explanation(self):
         send_mock = AsyncMock()

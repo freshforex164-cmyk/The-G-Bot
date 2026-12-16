@@ -667,8 +667,9 @@ def create_app(rt: Runtime, auth: Callable[..., Principal] | None = None, *,
         await rt.repo.audit(p.user_id, "tokens_captured", {"kinds": [body.kind], "method": "manual"})
         connected = None
         try:
-            await rt.manager.connect_new_sessions(p.user_id, [body.kind])
-            connected = True
+            results = await rt.manager.connect_new_sessions(p.user_id, [body.kind])
+            info = results.get(body.kind) or {}
+            connected = info.get("error") is None and info.get("balance") is not None
         except Exception as exc:
             log.warning("manual session connection check failed: %s", type(exc).__name__)
             connected = False

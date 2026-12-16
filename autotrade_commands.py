@@ -25,6 +25,8 @@ logger = logging.getLogger(__name__)
 AUTOTRADE_COMMANDS = [
     {"command": "autotrade", "description": "Auto-trading overview (Demo by default)"},
     {"command": "at_login", "description": "Connect your Pocket Option account"},
+    {"command": "at_pair", "description": "Show your private browser pairing link"},
+    {"command": "at_pair_status", "description": "Verify your selected account connection"},
     {"command": "at_session", "description": "Paste your Pocket Option session (SSID)"},
     {"command": "at_start", "description": "Start your auto-trading bot"},
     {"command": "at_stop", "description": "Stop your auto-trading bot"},
@@ -40,7 +42,7 @@ AUTOTRADE_ADMIN_COMMANDS = [
     {"command": "at_resume", "description": "Allow auto-trades again"},
     {"command": "at_lab", "description": "Strategy Laboratory & Experiment Manager"},
 ]
-USER_COMMANDS = {c["command"] for c in AUTOTRADE_COMMANDS}
+USER_COMMANDS = {c["command"] for c in AUTOTRADE_COMMANDS} | {"at_pair_help"}
 ADMIN_COMMANDS = {c["command"] for c in AUTOTRADE_ADMIN_COMMANDS} | {"lab"}
 ALL_COMMANDS = USER_COMMANDS | ADMIN_COMMANDS
 
@@ -379,7 +381,7 @@ class AutotradeCommands:
         buttons = []
         link = self.client.pair_link(uid) if hasattr(self.client, "pair_link") else None
         if link:
-            buttons.append([{"text": "🌐 Pair in Browser", "url": link}])
+            buttons.append([{"text": "🌐 Pair in Browser", "callback_data": "at:pair"}])
         else:
             buttons.append([{"text": "🌐 Pair in Browser", "callback_data": "at:pair_help"}])
         buttons.append([{"text": "🔑 Connect with SSID", "callback_data": "at:session"}])
@@ -595,6 +597,43 @@ class AutotradeCommands:
             stats = await c.stats(uid)
             await self.reply(chat_id, overview_text(stats) + "\n\nCommands: /at_login /at_start /at_stop "
                              "/at_stats /at_balance /at_set /at_live /at_demo /at_logout")
+        elif command == "at_pair":
+            link = c.pair_link(uid)
+            if not link:
+                await self._run("at_pair_help", chat_id, uid, "")
+                return
+            rows = [[{"text": "🌐 Open Pairing Page", "url": link}]]
+            # Telegram copy_text accepts 1–256 characters; longer links remain selectable.
+            if len(link) <= 256:
+                rows.append([{"text": "📋 Copy Link", "copy_text": {"text": link}}])
+            rows.extend([
+                [{"text": "🔄 Check Status", "callback_data": "at:pair_status"}],
+                [{"text": "🔑 Connect with SSID", "callback_data": "at:session"}],
+                [{"text": "🏠 Main Menu", "callback_data": "menu:main"}],
+            ])
+            await self.login_reply(
+                chat_id,
+                "🌐 <b>Pair Pocket Option in Browser</b>\n\n"
+                "Copy the private link below and open it in your chosen compatible browser "
+                "(Yandex, Chrome, Firefox or another browser with Session Linker support). "
+                "If Telegram opens an in-app browser, copy the link into your external browser.\n\n"
+                f"<code>{html.escape(link)}</code>\n\n"
+                "Sign in to the intended Demo or Real account and complete pairing with "
+                "the existing G-Bot Session Linker. Then tap Check Status. "
+                "The link expires in 15 minutes; generate a new link if it expires. "
+                "Do not share this link. Connection is not verified until the backend confirms it.",
+                {"inline_keyboard": rows},
+            )
+        elif command == "at_pair_status":
+            data = await c.balance(uid, fresh=True)
+            value = data.get("balance")
+            verified = (isinstance(value, (int, float)) and not isinstance(value, bool)
+                        and math.isfinite(value) and data.get("fresh") is True and not data.get("error"))
+            account = "Real" if data.get("account") == "real" else "Demo"
+            text = (f"✅ {account} connection verified by Pocket Option. Balance: {value:,.2f}."
+                    if verified else f"⚠️ {account} connection is not verified. "
+                    "Complete pairing or reconnect, then check again. No trading has been started.")
+            await self.reply(chat_id, text, self.login_markup(uid))
         elif command == "at_pair_help":
             diagnostic = ""
             if self.client:
