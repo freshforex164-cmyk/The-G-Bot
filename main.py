@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+from pathlib import Path
+import subprocess
 import logging
 import os
 from datetime import datetime, timezone
@@ -41,6 +43,22 @@ from telegram_bot import (
 )
 
 logger = logging.getLogger("g_bots.main")
+
+def _safe_git_version() -> str | None:
+    try:
+        res = subprocess.run(
+            ["git", "rev-parse", "--short", "HEAD"],
+            capture_output=True,
+            text=True,
+            timeout=2,
+            cwd=Path(__file__).resolve().parent,
+        )
+        if res.returncode == 0 and res.stdout.strip():
+            return res.stdout.strip()
+    except Exception:
+        pass
+    return None
+
 
 
 def _numeric_chat_id(*names: str) -> int:
@@ -720,28 +738,88 @@ async def run_serve() -> None:
 
     async def startup_status() -> None:
         try:
-            await asyncio.wait_for(
-                scanner.wait_until_ready(),
-                timeout=config.INITIAL_CONNECT_TIMEOUT_SECONDS + 10,
+            # Wait briefly for initial feed readiness without blocking startup notifications
+            try:
+                await asyncio.wait_for(
+                    scanner.wait_until_ready(),
+                    timeout=min(5.0, config.INITIAL_CONNECT_TIMEOUT_SECONDS),
+                )
+            except (TimeoutError, Exception):
+                logger.info("Proceeding with startup status (feed connecting in background).")
+
+            database_label = "PostgreSQL" if subscribers.backend == "postgres" else "File"
+            commit = _safe_git_version()
+            commit_tag = f" <code>({commit})</code>" if commit else ""
+
+            # 1. Feed / Signal Engine status
+            feed_connected = bool(getattr(scanner.broker, "is_connected", False))
+            if feed_connected:
+                signal_status = f"Streaming ({len(scanner.pairs)} pairs)"
+            else:
+                signal_status = "Connecting (retrying in background)"
+
+            # 2. Broker Session / SSID status
+            ssid_configured = bool(
+                os.getenv("PO_SSID", "").strip() or os.getenv("AUTOTRADE_FEED_SSID", "").strip()
             )
-        except TimeoutError:
-            logger.warning("Initial feed connection timed out; Telegram polling remains active.")
-        database_label = "postgres" if subscribers.backend == "postgres" else "file"
-        message = (
-            f"GBot started. Feed {'OK' if scanner.broker.is_connected else 'NOT OK (retrying)'}, "
-            f"{len(scanner.pairs)} selected assets, {subscribers.count()} subscribers, "
-            f"database {database_label}."
-        )
-        unmatched_names = getattr(scanner, "unmatched_catalog_names", [])
-        if unmatched_names:
-            message += "\nCatalogue names not matched: " + ", ".join(unmatched_names)
-        try:
-            await bot.send_message(admin_chat_id, message, parse_mode=None)
-        except TelegramSendError as exc:
-            logger.warning(
-                "Startup status message could not be sent (%s).",
-                exc.status_code or type(exc).__name__,
-            )
+            if feed_connected:
+                session_status = f"Connected ({config.account_type()})"
+            elif ssid_configured:
+                session_status = "Configured (awaiting broker handshake)"
+            else:
+                session_status = "Missing (set PO_SSID in .env)"
+
+            # 3. Auto-Trade API status
+            autotrade_status = "Disabled (no JWT secret)"
+            if autotrade is not None:
+                try:
+                    await asyncio.wait_for(autotrade.active_users(), timeout=2.5)
+                    autotrade_status = "Available (HTTP 8100)"
+                except Exception:
+                    autotrade_status = "Unavailable / Starting (HTTP 8100)"
+
+            # 4. Operational readiness
+            if feed_connected:
+                readiness = "Ready (signals & auto-trade available)"
+            else:
+                readiness = "Telegram active; feed connecting in background"
+
+            lines = [
+                f"🚀 <b>GBot Started</b>{commit_tag}",
+                "",
+                "• <b>Telegram:</b> Active (polling updates)",
+                f"• <b>Signal Engine:</b> {signal_status}",
+                f"• <b>Auto-Trade API:</b> {autotrade_status}",
+                f"• <b>Broker Session:</b> {session_status}",
+                f"• <b>Subscribers:</b> {subscribers.count()} ({database_label})",
+                f"• <b>Readiness:</b> {readiness}",
+            ]
+            unmatched_names = getattr(scanner, "unmatched_catalog_names", [])
+            if unmatched_names:
+                lines.append("• <i>Catalogue unmatched:</i> " + ", ".join(unmatched_names))
+            message = "\n".join(lines)
+
+            recipients = {admin_chat_id}
+            if admin_id:
+                recipients.add(admin_id)
+            for raw in os.environ.get("ADMIN_IDS", "").split(","):
+                if raw.strip():
+                    try:
+                        recipients.add(int(raw.strip()))
+                    except ValueError:
+                        pass
+
+            for target_id in sorted(recipients):
+                try:
+                    await bot.send_message(target_id, message, parse_mode="HTML")
+                except Exception as exc:
+                    logger.warning(
+                        "Startup status message could not be sent to %s (%s).",
+                        target_id,
+                        getattr(exc, "status_code", None) or type(exc).__name__,
+                    )
+        except Exception as exc:
+            logger.warning("Startup status failed (%s).", type(exc).__name__)
 
     queue.start()
     scan_task = asyncio.create_task(scan_forever(), name="gbot-selected-asset-scanner")

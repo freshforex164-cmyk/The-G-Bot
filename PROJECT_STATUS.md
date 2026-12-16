@@ -1,3 +1,11 @@
+## 2026-12-16 Stage 3: Comprehensive Functional Assessment, Targeted Fixes & Verification
+- Stage 1 UX Assessment: Verified redesigned onboarding and returning-user status, seven-button main menu, interactive 11-category Help Centre, unconnected/connected /login flows, public command registration (start, login, help, stop), and admin-only Strategy Laboratory visibility.
+- Interactive Help Centre Hardening: Repaired telegram_core.py fallback command dispatch so /help always opens the interactive Help Centre rather than the legacy static summary.
+- Startup Notification Restored: Resolved missing VPS restart confirmation in main.py. Restored comprehensive, multi-recipient startup notification clearly distinguishing process start, Telegram polling, Signal Engine stream status, Auto-Trade API availability, broker session auth status, database backend, and operational readiness with git commit tracking and zero-delay broadcast.
+- Stage 2 Asset Intelligence Verification: Verified Strategy Compatibility Score (SCS 0-100) across all 7 dimensions, strict 80% payout floor, 45-point threshold, CandidateMarketBuffer rolling closed-candle caching, and unified asset-selection policy across manual auto-select, worker startup, and dynamic reselection.
+- Fixed & Martingale Risk Protection: Preserved post-trade reselection hysteresis (8 pts), 180s cooldown, sequence protection, MRVC thesis validation, and execution locks.
+- Automated Verification: Added tests/test_startup_notification.py; full test suite passing with 724 passed, 4 skipped, 46 subtests passed.
+
 ## 2026-12-15 Strategy Laboratory & Experimental Trading Framework (Parts A-J)
 - Normal, Reverse, and Shadow modes implemented with strict execution isolation.
 - Reverse mode: BUY executes as PUT, SELL executes as CALL; direction consistency maintained across entire Martingale sequence (Step 0, 1, 2).

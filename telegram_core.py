@@ -551,22 +551,18 @@ class TelegramCommandHandler:
                 else:
                     await self._status_reply(chat_id)
             elif command == "help":
-                await self._send_command_reply(
-                    chat_id,
-                    "GBot reports informational price-action signals from closed "
-                    "1-minute candles. Use /start to choose one asset, /status to "
-                    "check your selection, /pricecheck for its latest price, and "
-                    "/stop to stop receiving signals. Signals never place trades.\n\n"
-                    + (
-                        "Optional auto-trading runs on a separate service, starts in Demo "
-                        "and only works in a private chat: /autotrade.\n\n"
-                        if self.autotrade_enabled
-                        else ""
+                try:
+                    from help_centre import render_help_home
+                    text, markup = render_help_home()
+                    await self._render_menu(chat_id, text, markup)
+                except Exception:
+                    await self._send_command_reply(
+                        chat_id,
+                        "GBot reports informational price-action signals from closed "
+                        "1-minute candles. Use /start to open the main menu.",
+                        command="help",
+                        force=True,
                     )
-                    + html.escape(config.PAYOUT_DISCLAIMER, quote=False),
-                    command="help",
-                    force=True,
-                )
             elif command == "pricecheck":
                 await self._pricecheck_reply(chat_id)
             else:
