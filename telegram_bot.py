@@ -175,13 +175,95 @@ class TelegramBotClient(core.TelegramBotClient):
 
 
 class TelegramCommandHandler(core.TelegramCommandHandler):
-    def __init__(self, *args, token_service: Any = None, **kwargs):
+    def __init__(
+        self,
+        *args,
+        token_service: Any = None,
+        payment_service: Any = None,
+        referral_service: Any = None,
+        entitlement_service: Any = None,
+        **kwargs
+    ):
         super().__init__(*args, **kwargs)
         self.admin_ids = configured_admin_ids(self.admin_id)
         self._photo_menus: set[int] = set()
         self._menu_context: dict[int, str] = {}
         self._last_incoming_message_id: dict[int, int] = {}
         self._token_service = token_service
+        self._payment_service = payment_service
+        self._referral_service = referral_service
+        self._entitlement_service = entitlement_service
+
+    @property
+    def referral_service(self) -> Any:
+        if getattr(self, "_referral_service", None) is None:
+            try:
+                from referrals.config import load_referral_config
+                from referrals.repository import PostgresReferralRepository, InMemoryReferralRepository
+                from referrals.service import ReferralService
+                import os
+                db_url = os.environ.get("DATABASE_URL", "").strip()
+                if db_url and hasattr(getattr(self, "subscribers", None), "_pool"):
+                    repo = PostgresReferralRepository(self.subscribers._pool)
+                else:
+                    repo = InMemoryReferralRepository()
+                self._referral_service = ReferralService(repo, self.token_service, load_referral_config())
+            except Exception as exc:
+                from referrals.config import load_referral_config
+                from referrals.repository import InMemoryReferralRepository
+                from referrals.service import ReferralService
+                self._referral_service = ReferralService(InMemoryReferralRepository(), self.token_service, load_referral_config())
+        return self._referral_service
+
+    @property
+    def payment_service(self) -> Any:
+        if getattr(self, "_payment_service", None) is None:
+            try:
+                from payments.config import load_payment_config
+                from payments.paystack import PaystackPaymentProvider
+                from payments.repository import PostgresPaymentRepository, InMemoryPaymentRepository
+                from payments.service import PaymentService
+                import os
+                db_url = os.environ.get("DATABASE_URL", "").strip()
+                if db_url and hasattr(getattr(self, "subscribers", None), "_pool"):
+                    repo = PostgresPaymentRepository(self.subscribers._pool)
+                else:
+                    repo = InMemoryPaymentRepository()
+                cfg = load_payment_config()
+                self._payment_service = PaymentService(
+                    PaystackPaymentProvider(cfg), repo, self.token_service, cfg, referral_service=self.referral_service
+                )
+            except Exception as exc:
+                from payments.config import load_payment_config
+                from payments.paystack import PaystackPaymentProvider
+                from payments.repository import InMemoryPaymentRepository
+                from payments.service import PaymentService
+                cfg = load_payment_config()
+                self._payment_service = PaymentService(
+                    PaystackPaymentProvider(cfg), InMemoryPaymentRepository(), self.token_service, cfg, referral_service=self.referral_service
+                )
+        return self._payment_service
+
+    @property
+    def entitlement_service(self) -> Any:
+        if getattr(self, "_entitlement_service", None) is None:
+            try:
+                from entitlements.config import load_entitlement_config
+                from entitlements.repository import PostgresEntitlementRepository, InMemoryEntitlementRepository
+                from entitlements.service import EntitlementService
+                import os
+                db_url = os.environ.get("DATABASE_URL", "").strip()
+                if db_url and hasattr(getattr(self, "subscribers", None), "_pool"):
+                    repo = PostgresEntitlementRepository(self.subscribers._pool)
+                else:
+                    repo = InMemoryEntitlementRepository()
+                self._entitlement_service = EntitlementService(repo, self.token_service, load_entitlement_config())
+            except Exception as exc:
+                from entitlements.config import load_entitlement_config
+                from entitlements.repository import InMemoryEntitlementRepository
+                from entitlements.service import EntitlementService
+                self._entitlement_service = EntitlementService(InMemoryEntitlementRepository(), self.token_service, load_entitlement_config())
+        return self._entitlement_service
 
     @property
     def token_service(self) -> Any:
@@ -399,6 +481,18 @@ class TelegramCommandHandler(core.TelegramCommandHandler):
             chat_id = self._update_chat_id(update)
             if chat_id is not None:
                 self._last_incoming_message_id[int(chat_id)] = incoming["message_id"]
+            text = str(incoming.get("text", "")).strip()
+            if text.startswith("/start"):
+                parts = text.split(maxsplit=1)
+                if len(parts) > 1 and parts[1].startswith("ref"):
+                    ref_payload = parts[1]
+                    sender = incoming.get("from", {})
+                    sender_id = sender.get("id") or chat_id
+                    if sender_id and getattr(self, "referral_service", None):
+                        try:
+                            await self.referral_service.register_referral(f"tg:{sender_id}", ref_payload)
+                        except Exception as exc:
+                            logger.warning("Referral registration error: %s", exc)
         callback = update.get("callback_query")
         if isinstance(callback, Mapping):
             data = str(callback.get("data", ""))
@@ -471,6 +565,30 @@ class TelegramCommandHandler(core.TelegramCommandHandler):
                 else:
                     nav_target = data[5:] if data.startswith("menu:") else data
                     task = asyncio.create_task(self._navigate_locked(chat_id, nav_target, sender_id))
+                self._nav_tasks = getattr(self, "_nav_tasks", set())
+                self._nav_tasks.add(task)
+                task.add_done_callback(self._nav_tasks.discard)
+                return
+            elif data.startswith("pkg:") or data.startswith("pay:"):
+                callback_id = callback.get("id")
+                if callback_id is not None:
+                    try:
+                        await self.client.answer_callback(str(callback_id))
+                    except TelegramSendError as exc:
+                        logger.warning("Callback answer failed (%s).", type(exc).__name__)
+                chat_id = self._update_chat_id(update)
+                if chat_id is None:
+                    return
+                sender = callback.get("from", {})
+                sender_id = sender.get("id") if isinstance(sender, Mapping) else None
+                if data.startswith("pkg:"):
+                    pkg_id = data.removeprefix("pkg:")
+                    task = asyncio.create_task(self._handle_package_checkout(chat_id, sender_id, pkg_id))
+                elif data.startswith("pay:check:"):
+                    ref = data.removeprefix("pay:check:")
+                    task = asyncio.create_task(self._handle_payment_check(chat_id, sender_id, ref))
+                else:
+                    return
                 self._nav_tasks = getattr(self, "_nav_tasks", set())
                 self._nav_tasks.add(task)
                 task.add_done_callback(self._nav_tasks.discard)
@@ -838,17 +956,27 @@ class TelegramCommandHandler(core.TelegramCommandHandler):
             )
             await self._render_menu(chat_id, text, markup)
         elif target in ("referrals", "menu:referrals"):
+            uid = sender_id or chat_id
+            uid_str = f"tg:{uid}"
+            stats = await self.referral_service.get_referral_stats(uid_str)
             text = (
-                "🔗 <b>Referral Programme</b>\n\n"
-                "The automated referral reward system is currently in preparation and will be activated in an upcoming release.\n\n"
-                "✨ <b>Upcoming Benefits:</b>\n"
-                "• Dual 100-token reward for both you and your referred trader.\n"
-                "• Automatic attribution via private Telegram deep link.\n"
-                "• Instant ledger credit upon account verification.\n\n"
-                "<i>Stay tuned for the official launch!</i>"
+                "🔗 <b>G-Bot Referral Programme</b>\n\n"
+                "Invite fellow traders using your personal referral link:\n"
+                f"<code>{stats['link']}</code>\n\n"
+                "📊 <b>Your Referral Statistics:</b>\n"
+                f"• Total Referrals: <b>{stats['total']}</b>\n"
+                f"• Pending Signups: <b>{stats['pending']}</b>\n"
+                f"• Qualified Purchases: <b>{stats['qualified']}</b>\n"
+                f"• Rewarded Referrals: <b>{stats['rewarded']}</b>\n"
+                f"• Earned Tokens: <b>{stats['earned_tokens']:,} tokens</b>\n\n"
+                "💡 <i>" + (
+                    "Referral rewards are active." if stats.get("reward_policy_active")
+                    else "Referral attribution is active. Automated token reward distribution will be activated in an upcoming release once commercial policy is finalized by the administrator."
+                ) + "</i>"
             )
             markup = keyboard(
-                [("🔙 Back to Wallet", "menu:wallet"), ("🏠 Main Menu", "menu:main")]
+                [("🔄 Refresh", "menu:referrals"), ("🔙 Back to Wallet", "menu:wallet")],
+                [("🏠 Main Menu", "menu:main")]
             )
             await self._render_menu(chat_id, text, markup)
         elif target in ("settings_help", "menu:settings_help"):
@@ -947,9 +1075,154 @@ class TelegramCommandHandler(core.TelegramCommandHandler):
         from tokens.packages import format_packages_text
         text = format_packages_text()
         markup = keyboard(
+            [("📦 Starter ($1.00)", "pkg:starter"), ("📦 Basic ($2.50)", "pkg:basic")],
+            [("📦 Standard ($4.00)", "pkg:standard"), ("📦 Premium ($7.00)", "pkg:premium")],
+            [("📦 Ultimate ($12.00)", "pkg:ultimate")],
             [("💎 Token Centre", "menu:tokens"), ("🏠 Main Menu", "menu:main")]
         )
         await self._render_menu(chat_id, text, markup)
+
+    async def _handle_package_checkout(self, chat_id: int, sender_id: int | None, package_id: str) -> None:
+        from tokens.packages import get_package_by_id
+        pkg = get_package_by_id(package_id)
+        if pkg is None:
+            await self._render_menu(
+                chat_id,
+                "⚠️ <b>Unknown Package</b>\n\nThe selected token package does not exist.",
+                keyboard([("📦 View Packages", "menu:tokens:packages"), ("🏠 Main Menu", "menu:main")])
+            )
+            return
+
+        uid = sender_id or chat_id
+        uid_str = f"tg:{uid}"
+
+        if not self.payment_service.is_available:
+            text = (
+                "💳 <b>Paystack Online Checkout</b>\n\n"
+                f"Package: <b>{pkg.name}</b> ({pkg.tokens:,} tokens — ${pkg.target_price_usd:.2f})\n\n"
+                "Automated card checkout is currently undergoing merchant account review and will be activated shortly.\n\n"
+                "To purchase token packages or request direct allocation in the meantime, please contact support:\n"
+                "👉 <b>@Goodness_Forex1</b>"
+            )
+            markup = keyboard(
+                [("💬 Contact Support", "url:https://t.me/Goodness_Forex1")],
+                [("🔙 Back to Packages", "menu:tokens:packages"), ("🏠 Main Menu", "menu:main")]
+            )
+            await self._render_menu(chat_id, text, markup)
+            return
+
+        try:
+            resp = await self.payment_service.initialize_checkout(uid_str, package_id)
+            amount = resp.metadata.get("amount", pkg.target_price_usd)
+            currency = resp.metadata.get("currency", "NGN")
+            text = (
+                f"💳 <b>Paystack Checkout · {pkg.name} Package</b>\n\n"
+                f"• <b>Tokens:</b> {pkg.tokens:,} units\n"
+                f"• <b>Amount:</b> {currency} {amount:,.2f}\n"
+                f"• <b>Reference:</b> <code>{resp.reference}</code>\n\n"
+                "Tap <b>💳 Pay Online Now</b> to complete payment in your browser, then tap <b>🔄 Check Payment Status</b>:"
+            )
+            markup = keyboard(
+                [("💳 Pay Online Now", f"url:{resp.checkout_url}")],
+                [("🔄 Check Payment Status", f"pay:check:{resp.reference}")],
+                [("🔙 Back to Packages", "menu:tokens:packages"), ("🏠 Main Menu", "menu:main")]
+            )
+            await self._render_menu(chat_id, text, markup)
+        except Exception as exc:
+            logger.error("Checkout initialization failed for %s (%s): %s", uid_str, package_id, exc)
+            text = (
+                "⚠️ <b>Checkout Unavailable</b>\n\n"
+                "Could not initialize the payment checkout session at this moment. Please try again shortly or contact support."
+            )
+            markup = keyboard(
+                [("🔄 Try Again", f"pkg:{package_id}"), ("🔙 Back to Packages", "menu:tokens:packages")],
+                [("🏠 Main Menu", "menu:main")]
+            )
+            await self._render_menu(chat_id, text, markup)
+
+    async def _handle_payment_check(self, chat_id: int, sender_id: int | None, reference: str) -> None:
+        try:
+            tx = await self.payment_service.verify_and_sync_transaction(reference)
+            if tx is None:
+                status_info = await self.payment_service.get_transaction_status(reference)
+                if not status_info.get("found"):
+                    await self._render_menu(
+                        chat_id,
+                        f"⚠️ <b>Transaction Not Found</b>\n\nReference <code>{reference}</code> was not found.",
+                        keyboard([("📦 View Packages", "menu:tokens:packages"), ("🏠 Main Menu", "menu:main")])
+                    )
+                    return
+
+            if tx and (tx.token_fulfilled or tx.status == "successful"):
+                text = (
+                    "✅ <b>Payment Confirmed!</b>\n\n"
+                    f"Transaction <code>{reference}</code> has been verified.\n"
+                    f"<b>+{tx.token_amount:,} tokens</b> have been credited to your G-Bot wallet!\n\n"
+                    "Your tokens are active immediately. You may now start Real Auto-Trade sequences."
+                )
+                markup = keyboard(
+                    [("💰 Check Balance", "menu:tokens"), ("📈 Start Auto-Trade", "menu:autotrade")],
+                    [("🏠 Main Menu", "menu:main")]
+                )
+                await self._render_menu(chat_id, text, markup)
+            elif tx and tx.status in ("failed", "cancelled"):
+                text = (
+                    "❌ <b>Payment Unsuccessful</b>\n\n"
+                    f"Transaction reference <code>{reference}</code> was not completed.\n\n"
+                    "If you were charged, please contact official support with your reference for manual reconciliation."
+                )
+                markup = keyboard(
+                    [("💬 Contact Support", "url:https://t.me/Goodness_Forex1")],
+                    [("📦 Try Another Package", "menu:tokens:packages"), ("🏠 Main Menu", "menu:main")]
+                )
+                await self._render_menu(chat_id, text, markup)
+            else:
+                text = (
+                    "⏳ <b>Payment Status: Processing</b>\n\n"
+                    f"We are awaiting final confirmation for reference <code>{reference}</code>.\n\n"
+                    "Once Paystack confirms the transaction, your token balance will update automatically."
+                )
+                markup = keyboard(
+                    [("🔄 Check Again", f"pay:check:{reference}")],
+                    [("🔙 Back to Packages", "menu:tokens:packages"), ("🏠 Main Menu", "menu:main")]
+                )
+                await self._render_menu(chat_id, text, markup)
+        except Exception as exc:
+            logger.error("Payment check error for %s: %s", reference, exc)
+            text = (
+                "⚠️ <b>Status Check Error</b>\n\n"
+                "Unable to verify payment status at this time. Please try again in a few moments."
+            )
+            markup = keyboard(
+                [("🔄 Try Again", f"pay:check:{reference}"), ("🏠 Main Menu", "menu:main")]
+            )
+            await self._render_menu(chat_id, text, markup)
+
+    async def _start_autotrade(self, chat_id: int, name: str) -> None:
+        if self._is_auto(chat_id):
+            await self._render_mode_menu(chat_id, name)
+            return
+        uid_str = f"tg:{chat_id}"
+        try:
+            state = await self.autotrade.setup_state(int(chat_id)) if self.autotrade else {}
+        except Exception:
+            state = {}
+        if state.get("kind") == "real" and getattr(self, "entitlement_service", None):
+            access = await self.entitlement_service.check_access(uid_str, "auto_trade_real")
+            if not access.allowed:
+                text = (
+                    "💎 <b>Token Replenishment Required</b>\n\n"
+                    f"{access.reason}\n\n"
+                    "Real Auto-Trade requires token units to execute trade sequences. Tap <b>📦 Buy Token Packages</b> below to replenish your balance, or switch to 🧪 Demo mode."
+                )
+                markup = keyboard(
+                    [("📦 Buy Token Packages", "menu:tokens:packages")],
+                    [("🧪 Switch to Demo", "at:set_kind:demo")],
+                    [("🔙 Back to Trading", "menu:trading"), ("🏠 Main Menu", "menu:main")]
+                )
+                await self._render_menu(chat_id, text, markup)
+                return
+        await super()._start_autotrade(chat_id, name)
 
     async def _show_token_history(self, chat_id: int, sender_id: int | None, page: int = 0) -> None:
         from tokens.models import TransactionType

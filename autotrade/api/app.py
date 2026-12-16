@@ -99,6 +99,13 @@ def jwt_principal(secret: str, audience: str | None = None) -> Callable[..., Pri
     return dep
 
 
+class CheckoutBody(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+    package_id: str = Field(min_length=1, max_length=64)
+    email: str | None = Field(None, max_length=256)
+    callback_url: str | None = Field(None, max_length=1024)
+
+
 class SettingsPatch(BaseModel):
     model_config = ConfigDict(extra="forbid")
     mode: Literal["demo", "live"] | None = None
@@ -792,5 +799,120 @@ def create_app(rt: Runtime, auth: Callable[..., Principal] | None = None, *,
         lab_event("LAB_AUTHORIZATION_SUCCESS", stage="backend")
         ts = await rt.manager.reset_lab_stats(p.user_id, experiment_id=experiment_id)
         return {"ok": True, "stats_baseline_at": ts}
+
+    # ---- payments & webhooks -------------------------------------------------------------
+    @app.post("/payments/paystack/webhook")
+    async def paystack_webhook(request: Request):
+        payments = getattr(rt, "payments", None)
+        if not payments:
+            raise HTTPException(503, "payment service is not available")
+        raw_body = await request.body()
+        headers = dict(request.headers)
+        from payments.provider import InvalidWebhookSignatureError, ProviderUnavailableError
+        try:
+            result = await payments.process_webhook(raw_body, headers)
+            return JSONResponse(status_code=200, content=result)
+        except InvalidWebhookSignatureError as exc:
+            log.warning("Invalid Paystack webhook signature: %s", exc)
+            raise HTTPException(400, "invalid signature") from None
+        except ProviderUnavailableError as exc:
+            raise HTTPException(503, str(exc)) from None
+        except Exception as exc:
+            log.error("Paystack webhook processing error: %s", exc)
+            raise HTTPException(500, "webhook processing error") from None
+
+    @app.get("/payments/paystack/callback", response_class=HTMLResponse)
+    async def paystack_callback(reference: str | None = None, trxref: str | None = None) -> HTMLResponse:
+        ref = (reference or trxref or "").strip()
+        if not ref:
+            return HTMLResponse("<h3>Invalid payment reference</h3>", status_code=400)
+
+        status_text = "Processing"
+        badge_color = "#f59e0b"
+        icon = "⏳"
+        detail = "Your payment is currently being verified. Once confirmed, tokens will be credited automatically."
+        tokens = 0
+        amount_str = ""
+
+        payments = getattr(rt, "payments", None)
+        if payments:
+            try:
+                tx = await payments.verify_and_sync_transaction(ref)
+                if tx and tx.status == "successful":
+                    status_text = "Payment Verified & Fulfilled"
+                    badge_color = "#10b981"
+                    icon = "✅"
+                    tokens = tx.token_amount
+                    amount_str = f"{tx.currency} {tx.amount:,.2f}"
+                    detail = f"Successfully credited {tokens:,} tokens to your G-Bot account. You may now return to Telegram to trade."
+                elif tx and tx.status in ("failed", "cancelled"):
+                    status_text = "Payment Unsuccessful"
+                    badge_color = "#ef4444"
+                    icon = "❌"
+                    detail = "The payment was not successful. Please try again or contact support."
+            except Exception as exc:
+                log.error("Payment callback verification error for %s: %s", ref, exc)
+
+        html = f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>G-Bot · Payment Status</title>
+  <style>
+    body {{ font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; background: #0f172a; color: #f8fafc; display: flex; justify-content: center; align-items: center; min-height: 100vh; margin: 0; padding: 1rem; }}
+    .card {{ background: #1e293b; border-radius: 12px; padding: 2rem; max-width: 440px; width: 100%; box-shadow: 0 10px 25px -5px rgba(0,0,0,0.5); text-align: center; border: 1px solid #334155; }}
+    .badge {{ display: inline-flex; align-items: center; gap: 0.5rem; background: {badge_color}22; color: {badge_color}; border: 1px solid {badge_color}; padding: 0.5rem 1rem; border-radius: 9999px; font-weight: 600; font-size: 0.95rem; margin-bottom: 1.5rem; }}
+    h1 {{ font-size: 1.4rem; margin: 0 0 1rem; color: #fff; }}
+    p {{ color: #94a3b8; line-height: 1.5; margin: 0 0 1.5rem; font-size: 0.95rem; }}
+    .ref {{ font-family: monospace; background: #0f172a; padding: 0.5rem; border-radius: 6px; font-size: 0.85rem; color: #cbd5e1; word-break: break-all; margin-bottom: 1.5rem; }}
+    .btn {{ display: inline-block; background: #3b82f6; color: #fff; text-decoration: none; padding: 0.75rem 1.5rem; border-radius: 8px; font-weight: 600; font-size: 0.95rem; transition: background 0.2s; }}
+    .btn:hover {{ background: #2563eb; }}
+  </style>
+</head>
+<body>
+  <div class="card">
+    <div class="badge">{icon} {status_text}</div>
+    <h1>G-Bot Payment Verification</h1>
+    <p>{detail}</p>
+    <div class="ref">Reference: {ref}</div>
+    <a href="https://t.me" class="btn">Return to Telegram</a>
+  </div>
+</body>
+</html>"""
+        return HTMLResponse(html)
+
+    @app.post("/payments/checkout")
+    async def create_checkout(body: CheckoutBody, p: Principal = Depends(full)):
+        payments = getattr(rt, "payments", None)
+        if not payments:
+            raise HTTPException(503, "payment service is not available")
+        from payments.provider import ProviderUnavailableError
+        try:
+            resp = await payments.initialize_checkout(
+                p.user_id, body.package_id, email=body.email, callback_url=body.callback_url
+            )
+            return {"checkout_url": resp.checkout_url, "reference": resp.reference, "provider": resp.provider}
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from None
+        except ProviderUnavailableError as exc:
+            raise HTTPException(503, str(exc)) from None
+
+    @app.get("/payments/status/{reference}")
+    async def payment_status(reference: str, p: Principal = Depends(full)):
+        payments = getattr(rt, "payments", None)
+        if not payments:
+            raise HTTPException(503, "payment service is not available")
+        return await payments.get_transaction_status(reference)
+
+    @app.get("/payments/admin/transactions")
+    async def admin_list_transactions(limit: int = 100, offset: int = 0, p: Principal = Depends(full)):
+        if not p.is_admin:
+            raise HTTPException(403, "admin only")
+        payments = getattr(rt, "payments", None)
+        if not payments:
+            return {"transactions": []}
+        txs = await payments.repo.list_all_transactions(limit=limit, offset=offset)
+        return {"transactions": [t.to_dict() for t in txs]}
 
     return app

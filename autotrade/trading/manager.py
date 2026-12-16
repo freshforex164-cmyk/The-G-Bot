@@ -51,10 +51,11 @@ class TradingManager:
     def __init__(self, *, cfg: Config, repo: Repository, vault: TokenVault, health: SessionHealth,
                  feed: SharedMarketFeed, broker_factory: Callable[[str], BrokerClient],
                  risk: RiskManager | None = None, clock: Clock | None = None,
-                 reconnect_base: float = 2.0, notifier: Any = None, token_service: Any = None):
+                 reconnect_base: float = 2.0, notifier: Any = None, token_service: Any = None, entitlements: Any = None):
         self._reconnect_base = reconnect_base
         self._notifier = notifier
         self.token_service = token_service
+        self.entitlements = entitlements
         self.cfg, self.repo, self.vault, self.health, self.feed = cfg, repo, vault, health, feed
         self._factory = broker_factory
         self._risk = risk or RiskManager()
@@ -119,6 +120,10 @@ class TradingManager:
                     raise LiveDisabled("live trading is not enabled")
                 s.validate(self.cfg)
                 kind = "demo" if s.mode == DEMO else "real"
+                if kind == "real" and getattr(self, "entitlements", None) is not None:
+                    access = await self.entitlements.check_access(user_id, "auto_trade_real")
+                    if not access.allowed:
+                        raise LiveDisabled(access.reason)
                 # One socket: the health check opens (or reuses) the pooled connection and the worker adopts it.
                 res = await self.health.check(user_id, kind, keep=True)
                 if not res.ok:

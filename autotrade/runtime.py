@@ -34,6 +34,9 @@ class Runtime:
     handshakes: HandshakeManager
     notifier: Any = None
     tokens: Any = None
+    payments: Any = None
+    referrals: Any = None
+    entitlements: Any = None
 
 
 def sign_in_network(cfg: Config) -> tuple[str, dict[str, str] | None]:
@@ -80,6 +83,52 @@ def build_runtime(cfg: Config, *, repo: Repository | None = None, keyring: KeyRi
             token_repo = InMemoryTokenRepository()
     from tokens.service import TokenService
     token_service = TokenService(token_repo)
+
+    payment_repo = getattr(repo, "payment_repo", None)
+    if payment_repo is None:
+        if hasattr(repo, "_pool"):
+            from payments.repository import PostgresPaymentRepository
+            payment_repo = PostgresPaymentRepository(repo._pool)
+        else:
+            from payments.repository import InMemoryPaymentRepository
+            payment_repo = InMemoryPaymentRepository()
+
+    referral_repo = getattr(repo, "referral_repo", None)
+    if referral_repo is None:
+        if hasattr(repo, "_pool"):
+            from referrals.repository import PostgresReferralRepository
+            referral_repo = PostgresReferralRepository(repo._pool)
+        else:
+            from referrals.repository import InMemoryReferralRepository
+            referral_repo = InMemoryReferralRepository()
+
+    entitlement_repo = getattr(repo, "entitlement_repo", None)
+    if entitlement_repo is None:
+        if hasattr(repo, "_pool"):
+            from entitlements.repository import PostgresEntitlementRepository
+            entitlement_repo = PostgresEntitlementRepository(repo._pool)
+        else:
+            from entitlements.repository import InMemoryEntitlementRepository
+            entitlement_repo = InMemoryEntitlementRepository()
+
+    from payments.config import load_payment_config
+    from payments.paystack import PaystackPaymentProvider
+    from payments.service import PaymentService
+    from referrals.config import load_referral_config
+    from referrals.service import ReferralService
+    from entitlements.config import load_entitlement_config
+    from entitlements.service import EntitlementService
+
+    payment_cfg = load_payment_config()
+    referral_cfg = load_referral_config()
+    entitlement_cfg = load_entitlement_config()
+
+    referral_service = ReferralService(referral_repo, token_service, referral_cfg)
+    payment_provider = PaystackPaymentProvider(payment_cfg)
+    payment_service = PaymentService(
+        payment_provider, payment_repo, token_service, payment_cfg, referral_service=referral_service
+    )
+    entitlement_service = EntitlementService(entitlement_repo, token_service, entitlement_cfg)
 
     manager = TradingManager(cfg=cfg, repo=repo, vault=vault, health=health, feed=feed,
                              broker_factory=broker_factory, clock=clock, reconnect_base=reconnect_base,
@@ -132,4 +181,5 @@ def build_runtime(cfg: Config, *, repo: Repository | None = None, keyring: KeyRi
                                  new_headless=cfg.chromium_new_headless)
 
     handshakes = HandshakeManager(cfg, backend_factory or default_backend, sink, clock, on_failure=notifier.send)
-    return Runtime(cfg, repo, vault, health, feed, manager, handshakes, notifier, token_service)
+    manager.entitlements = entitlement_service
+    return Runtime(cfg, repo, vault, health, feed, manager, handshakes, notifier, token_service, payment_service, referral_service, entitlement_service)

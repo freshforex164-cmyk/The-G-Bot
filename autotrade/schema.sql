@@ -181,3 +181,91 @@ begin
     end if;
   end loop;
 end $$;
+
+
+-- G BOT Payments & Webhook tables
+create table if not exists payment_transactions (
+  id                     bigserial   primary key,
+  reference              text        not null unique,
+  provider               text        not null default 'paystack',
+  user_id                text        not null,
+  package_id             text        not null,
+  amount                 numeric(12,2) not null,
+  currency               text        not null default 'NGN',
+  status                 text        not null default 'pending'
+                         check (status in ('pending', 'processing', 'successful', 'failed', 'cancelled', 'expired', 'refunded', 'disputed')),
+  token_amount           integer     not null default 0,
+  token_fulfilled        boolean     not null default false,
+  checkout_url           text,
+  created_at             timestamptz not null default now(),
+  verified_at            timestamptz,
+  fulfilled_at           timestamptz,
+  meta                   jsonb       not null default '{}'::jsonb
+);
+create index if not exists payment_transactions_user on payment_transactions (user_id, created_at desc);
+create index if not exists payment_transactions_status on payment_transactions (status);
+
+create table if not exists payment_webhook_events (
+  id                     bigserial   primary key,
+  event_id               text        not null unique,
+  provider               text        not null default 'paystack',
+  event_type             text        not null,
+  reference              text        not null,
+  raw_payload            jsonb       not null default '{}'::jsonb,
+  processed              boolean     not null default false,
+  created_at             timestamptz not null default now()
+);
+create index if not exists payment_webhook_events_ref on payment_webhook_events (reference);
+
+-- G BOT Referral tables
+create table if not exists referral_codes (
+  user_id                text        primary key,
+  code                   text        not null unique,
+  created_at             timestamptz not null default now()
+);
+
+create table if not exists referral_attributions (
+  id                          bigserial   primary key,
+  referrer_user_id            text        not null,
+  referred_user_id            text        not null unique,
+  referral_code               text        not null,
+  status                      text        not null default 'pending'
+                              check (status in ('pending', 'qualified', 'rewarded', 'rejected')),
+  qualifying_transaction_ref  text,
+  reward_amount               integer     not null default 0,
+  created_at                  timestamptz not null default now(),
+  qualified_at                timestamptz,
+  rewarded_at                 timestamptz,
+  meta                        jsonb       not null default '{}'::jsonb
+);
+create index if not exists referral_attributions_referrer on referral_attributions (referrer_user_id);
+
+-- G BOT Entitlements table
+create table if not exists user_entitlements (
+  id                     bigserial   primary key,
+  user_id                text        not null,
+  feature                text        not null,
+  status                 text        not null default 'active'
+                         check (status in ('active', 'expired', 'revoked', 'suspended')),
+  expires_at             timestamptz,
+  package_id             text,
+  created_at             timestamptz not null default now(),
+  updated_at             timestamptz not null default now(),
+  unique (user_id, feature)
+);
+
+alter table payment_transactions   enable row level security;
+alter table payment_webhook_events enable row level security;
+alter table referral_codes         enable row level security;
+alter table referral_attributions  enable row level security;
+alter table user_entitlements      enable row level security;
+
+do $$
+declare r text;
+begin
+  foreach r in array array['anon','authenticated'] loop
+    if exists (select 1 from pg_roles where rolname = r) then
+      execute format('revoke all on payment_transactions, payment_webhook_events, referral_codes, referral_attributions, user_entitlements from %I', r);
+    end if;
+  end loop;
+end $$;
