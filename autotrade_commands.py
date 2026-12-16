@@ -96,6 +96,7 @@ def settings_menu_markup() -> dict[str, Any]:
             + row("🛑 Stop Balance (pause at)", "stop_balance", [("Off", "0"), ("$50", "50"), ("$100", "100"), ("$200", "200")])
             + row("📉 Daily stop-loss", "stop_loss", [("Off", "0"), ("$10", "10"), ("$25", "25"), ("$50", "50")])
             + row("🔁 Stake mode", "stake_mode", [("Fixed", "fixed"), ("Martingale x2/x4", "martingale")]))
+    rows.append([{"text": "🏠 Main Menu", "callback_data": "menu:main"}])
     return {"inline_keyboard": rows}
 
 
@@ -320,8 +321,12 @@ class AutotradeCommands:
 
     @staticmethod
     def session_markup() -> dict[str, Any]:
-        return {"inline_keyboard": [[{"text": "🧪 Demo", "callback_data": "at:session:demo"},
-                                     {"text": "💰 Real", "callback_data": "at:session:real"}]]}
+        return {"inline_keyboard": [
+            [{"text": "🧪 Demo", "callback_data": "at:session:demo"},
+             {"text": "💰 Real", "callback_data": "at:session:real"}],
+            [{"text": "⬅️ Back", "callback_data": "at:login"},
+             {"text": "🏠 Main Menu", "callback_data": "menu:main"}],
+        ]}
 
     async def store_pasted_session(self, chat_id: int, sender_id: int | None, text: str) -> None:
         """Called after the pasted message was deleted. Saves it to the vault; never echoes or logs it."""
@@ -371,14 +376,14 @@ class AutotradeCommands:
 
     def login_markup(self, uid: int) -> dict[str, Any]:
         assert self.client is not None
-        buttons = [
-            [{"text": "🔑 Connect with SSID", "callback_data": "at:session"}],
-        ]
+        buttons = []
         link = self.client.pair_link(uid) if hasattr(self.client, "pair_link") else None
         if link:
-            buttons.append([{"text": "🔗 Pair in Browser", "url": link}])
+            buttons.append([{"text": "🌐 Pair in Browser", "url": link}])
         else:
-            buttons.append([{"text": "🔗 Pair in Browser", "callback_data": "at:pair_help"}])
+            buttons.append([{"text": "🌐 Pair in Browser", "callback_data": "at:pair_help"}])
+        buttons.append([{"text": "🔑 Connect with SSID", "callback_data": "at:session"}])
+        buttons.append([{"text": "🏠 Main Menu", "callback_data": "menu:main"}])
         return {"inline_keyboard": buttons}
 
     @staticmethod
@@ -631,7 +636,18 @@ class AutotradeCommands:
                 )
                 return
 
-            await self.reply(chat_id, SESSION_PICK_TEXT, self.session_markup())
+            await self.login_reply(
+                chat_id,
+                "🔗 <b>Connect Pocket Option</b>\n\n"
+                "Connect your account to enable automated trading:\n\n"
+                "🌐 <b>Pair in Browser (Recommended)</b>\n"
+                "Pairs automatically with your active browser session using the <i>G-Bot Session Linker</i> extension. "
+                "Fast, seamless, and completely secure.\n\n"
+                "🔐 <b>Connect with SSID</b>\n"
+                "Direct token connection: paste your raw Pocket Option session token starting with <code>42[\"auth\",...]</code>. "
+                "Stored encrypted; message deleted immediately.",
+                self.login_markup(uid),
+            )
         elif command in ("at_session", "at_" + "ssid"):
             choice = args.lower()
             if choice in ("demo", "real"):

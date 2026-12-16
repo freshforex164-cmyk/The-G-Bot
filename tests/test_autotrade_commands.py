@@ -200,10 +200,14 @@ class AutotradeCommandTests(unittest.IsolatedAsyncioTestCase):
     async def test_login_sends_email_prompt_callback_buttons(self):
         await self.send("/at_login")
         markup = self.chat.sent[-1][2]
-        for row in markup["inline_keyboard"][:1]:
-            self.assertEqual(row[0]["callback_data"], "at:session:demo")
-            self.assertNotIn("url", row[0])
-            self.assertNotIn("web_app", row[0])
+        texts = [b["text"] for row in markup["inline_keyboard"] for b in row]
+        self.assertTrue(any("Pair in Browser" in t for t in texts))
+        self.assertTrue(any("Connect with SSID" in t for t in texts))
+        # When choosing SSID connection, Demo and Real session options are presented
+        await self.send("/at_session")
+        session_markup = self.chat.sent[-1][2]
+        self.assertEqual(session_markup["inline_keyboard"][0][0]["callback_data"], "at:session:demo")
+        self.assertEqual(session_markup["inline_keyboard"][0][1]["callback_data"], "at:session:real")
 
     async def test_login_reuses_a_saved_session_instead_of_a_new_sign_in(self):
         self.service.sessions = {"demo": {"status": "active"}, "real": {"status": "active"}}
@@ -318,7 +322,7 @@ class RegisterCommandsTests(unittest.IsolatedAsyncioTestCase):
         await Bot("t").register_commands(ADMIN, extra_public=AUTOTRADE_COMMANDS, extra_admin=AUTOTRADE_ADMIN_COMMANDS)
         public = [c["command"] for c in calls[0][1]["commands"]]
         admin = [c["command"] for c in calls[1][1]["commands"]]
-        self.assertEqual(public, ["start", "stop"])
+        self.assertEqual(public, ["start", "login", "help", "stop"])
         self.assertNotIn("at_halt", public)
         self.assertIn("at_halt", admin)
         self.assertIn("at_resume", admin)
