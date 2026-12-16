@@ -20,7 +20,7 @@ from ..storage.transient import is_transient
 from ..storage.repo import BalanceRow, BotState, Repository, summarize
 from ..vault.service import TokenVault
 from .broker import BrokerClient, TradeOutcome, account_is_demo, map_exception
-from .models import DEMO, Decision, TradeRecord, TradingSettings
+from .models import DEMO, LIVE, Decision, TradeRecord, TradingSettings
 from .experiment import ExperimentConfig, ExperimentState, SUPPORTED_EXPIRIES, DEFAULT_EXPIRY
 from .shadow import create_shadow_record, evaluate_shadow_outcome
 from ..errors import SettingsError
@@ -149,7 +149,7 @@ class UserWorker:
                  strategies: dict[str, Callable[[], Strategy]] | None = None,
                  reconnect_base: float = 2.0, notifier: Notifier | None = None,
                  on_session_expired: Callable[[str, str, str], Awaitable[None]] | None = None,
-                 adopt: Callable[[str], Awaitable[BrokerClient | None]] | None = None):
+                 adopt: Callable[[str], Awaitable[BrokerClient | None]] | None = None, token_service: Any | None = None):
         self.user_id = user_id
         self._repo, self._vault, self._feed = repo, vault, feed
         self._factory, self._risk, self._clock = broker_factory, risk, clock
@@ -159,6 +159,15 @@ class UserWorker:
         self._notifier = notifier or NullNotifier()
         self._on_session_expired = on_session_expired
         self._adopt = adopt          # first session reuses the pooled connection from the start-up check
+        if token_service is not None:
+            self._token_service = token_service
+        else:
+            token_repo = getattr(self._repo, "token_repo", None)
+            if token_repo is None:
+                from tokens.repository import InMemoryTokenRepository
+                token_repo = InMemoryTokenRepository()
+            from tokens.service import TokenService
+            self._token_service = TokenService(token_repo)
         self._execution_lock = asyncio.Lock()
         self._martingale_active = False
         self._sequence: dict | None = None
@@ -218,6 +227,41 @@ class UserWorker:
         self._alerted_reason: str | None = None       # actionable skip already told to the user
 
     # -- control ------------------------------------------------------------------------------
+
+    @property
+    def token_service(self) -> Any:
+        return self._token_service
+
+    async def reconcile_pending_reservations(self) -> None:
+        """Reconcile any pending reservations after a worker restart or network interruption."""
+        try:
+            pending = await self._token_service.list_pending_reservations(self.user_id)
+            if not pending:
+                return
+            trades = await self._repo.get_all_trades_for_stats(self.user_id)
+            seq_to_trade = {
+                t.meta.get("sequence_id"): t
+                for t in trades
+                if t.meta and t.meta.get("sequence_id")
+            }
+            for res in pending:
+                trade = seq_to_trade.get(res.sequence_id)
+                if trade:
+                    if trade.status in ("open", "settled"):
+                        log.info("Reconciling accepted trade %s for sequence %s -> finalizing reservation", trade.client_ref, res.sequence_id)
+                        await self._token_service.finalize_reservation(
+                            res.sequence_id,
+                            meta={"reconciled_at_startup": True, "broker_trade_id": trade.broker_trade_id, "ref": trade.client_ref}
+                        )
+                    elif trade.status == "failed":
+                        log.info("Reconciling failed trade %s for sequence %s -> releasing reservation", trade.client_ref, res.sequence_id)
+                        await self._token_service.release_reservation(
+                            res.sequence_id,
+                            reason="reconciled_failed_trade",
+                            meta={"reconciled_at_startup": True, "ref": trade.client_ref}
+                        )
+        except Exception as exc:
+            log.warning("Failed to reconcile pending reservations for user %s: %s", self.user_id, exc)
 
     def get_cached_balance(
         self,
@@ -529,6 +573,7 @@ class UserWorker:
         self._broker = broker
         await self._adopt_open_trades(broker, s0.mode)
         await self._refresh_balance(broker)
+        await self.reconcile_pending_reservations()
         if symbols:
             await self._feed.acquire(symbols)
             ev = self._feed.register()
@@ -857,10 +902,50 @@ class UserWorker:
 
     async def _execute_trade(self, broker: BrokerClient, d: Decision, s: TradingSettings, symbols: tuple[str, ...],
                          *, pushed: bool = False, payout: int | None = None) -> None:
+        # Account Mode & Token Entitlement Evaluation
+        is_demo = (s.mode == DEMO) or (self._client_is_demo is True)
+        is_real = (s.mode == LIVE) and (self._client_is_demo is False)
+        recovery = d.meta.get("martingale_recovery") is True
+
+        if s.mode == LIVE and self._client_is_demo is None:
+            self._note("unverified_account_mode")
+            return
+        if self._client_is_demo is not None and self._client_is_demo != (s.mode == DEMO):
+            self._note("mode_mismatch")
+            return
+
+        effective = self._effective_settings(s)
+        needs_token = is_real and not recovery
+        sequence_id = d.meta.get("sequence_id") or uuid.uuid4().hex
+        d.meta["sequence_id"] = sequence_id
+
+        reservation = None
+        if needs_token:
+            from tokens.models import InsufficientTokensError
+            try:
+                reservation = await self._token_service.reserve_tokens(
+                    self.user_id,
+                    sequence_id,
+                    stake_mode=effective.stake_mode,
+                    meta={"asset": d.asset, "direction": d.direction, "reason": d.reason or ""},
+                )
+            except InsufficientTokensError:
+                self._note("insufficient_tokens")
+                self._alert(
+                    "Insufficient tokens to start a new Real Auto-Trade sequence. "
+                    "Your current token balance is insufficient for this sequence. "
+                    "Open Tokens & Packages to view your balance and available options."
+                )
+                self.skipped["insufficient_tokens"] = self.skipped.get("insufficient_tokens", 0) + 1
+                return
+            except Exception as exc:
+                self._note(f"token_reservation_error: {type(exc).__name__}")
+                log.error("Token reservation failed for user %s: %s", self.user_id, exc)
+                return
+
         now = self._clock.monotonic()
         day = utc_day_start(self._clock.utcnow())
         pnl = await self._repo.realized_pnl_since(self.user_id, day, s.mode)
-        effective = self._effective_settings(s)
         if not d.meta.get("martingale_recovery"):
             self.stakes.sync(effective, day)
         if self.experiment:
@@ -884,6 +969,8 @@ class UserWorker:
                           float(s.stake) * self.open_count)
         verdict = self._risk.check(effective, d, state)
         if not verdict.ok:
+            if reservation and reservation.status == "pending":
+                await self._token_service.release_reservation(sequence_id, reason=verdict.reason)
             self._note(verdict.reason)
             self._alert_skip(d, verdict.reason)
             self.status = WorkerStatus.PAUSED if verdict.halt else WorkerStatus.RUNNING
@@ -898,6 +985,8 @@ class UserWorker:
                 payout = None
         pv = self._risk.check_payout(s, payout)
         if not pv.ok:
+            if reservation and reservation.status == "pending":
+                await self._token_service.release_reservation(sequence_id, reason=pv.reason)
             self._note(pv.reason)
             self._alert_skip(d, pv.reason, payout=payout)
             return
@@ -915,6 +1004,8 @@ class UserWorker:
             balance = self.get_cached_balance(expected_mode=s.mode)
         sb = self._risk.check_balance(s, balance)
         if not sb.ok:
+            if reservation and reservation.status == "pending":
+                await self._token_service.release_reservation(sequence_id, reason=sb.reason)
             self._note(sb.reason)
             self.status = WorkerStatus.PAUSED
             if self._alerted_reason != sb.reason:
@@ -923,6 +1014,8 @@ class UserWorker:
             return
         if balance is None or balance < stake:
             reason = "balance_unavailable" if balance is None else "insufficient_balance"
+            if reservation and reservation.status == "pending":
+                await self._token_service.release_reservation(sequence_id, reason=reason)
             self._note(reason)
             if balance is None:
                 self._alert_skip(d, reason)
@@ -936,6 +1029,8 @@ class UserWorker:
             return
         t_risk_done = self._clock.monotonic()
         if pushed and self._expired(d):      # the checks took too long: never place a stale signal
+            if reservation and reservation.status == "pending":
+                await self._token_service.release_reservation(sequence_id, reason="signal_expired")
             self._note("signal_expired")
             self._alert_skip(d, "signal_expired")
             return
@@ -969,8 +1064,8 @@ class UserWorker:
             "executed_direction": executed_direction,
             "execution_mode": exec_mode,
         }
+        meta["sequence_id"] = sequence_id
         if effective.stake_mode == "martingale":
-            meta["sequence_id"] = d.meta.get("sequence_id") or uuid.uuid4().hex
             meta["sequence_status"] = "active"
             meta["sequence_settings"] = s.to_dict()
         if self.experiment:
@@ -1010,15 +1105,26 @@ class UserWorker:
         except BrokerError as exc:
             await self._repo.update_trade(self.user_id, ref, status="failed", error=str(exc)[:200])
             self._alert(failed_text(asset=name, direction=d.direction, setup=d.reason or ""))
+            if reservation and reservation.status == "pending":
+                await self._token_service.release_reservation(sequence_id, reason=f"broker_rejected: {exc}")
             return
         except (Disconnected, RateLimited) as exc:
             # The broker may have accepted the order: never retry, flag for review.
             await self._repo.update_trade(self.user_id, ref, status="unknown", error=type(exc).__name__)
+            if reservation and reservation.status == "pending":
+                await self._token_service.reconcile_submission(sequence_id, outcome="uncertain", reason=type(exc).__name__)
             raise
         except SessionExpired as exc:
             await self._repo.update_trade(self.user_id, ref, status="failed", error="session rejected")
+            if reservation and reservation.status == "pending":
+                await self._token_service.release_reservation(sequence_id, reason="session_expired")
             raise
         t_broker_ack = self._clock.monotonic()
+        if reservation and reservation.status == "pending":
+            await self._token_service.finalize_reservation(
+                sequence_id,
+                meta={"broker_trade_id": trade_id, "client_ref": ref, "asset": d.asset, "stake": stake}
+            )
         timing = {
             "signal_receipt_mono": t_receipt,
             "decision_mono": t_decision,

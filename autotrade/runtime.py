@@ -33,6 +33,7 @@ class Runtime:
     manager: TradingManager
     handshakes: HandshakeManager
     notifier: Any = None
+    tokens: Any = None
 
 
 def sign_in_network(cfg: Config) -> tuple[str, dict[str, str] | None]:
@@ -68,9 +69,21 @@ def build_runtime(cfg: Config, *, repo: Repository | None = None, keyring: KeyRi
     feed = SharedMarketFeed(feed_broker, clock)
     if notifier is None:
         notifier = TelegramNotifier(cfg.telegram_bot_token) if cfg.telegram_bot_token else NullNotifier()
+
+    token_repo = getattr(repo, "token_repo", None)
+    if token_repo is None:
+        if hasattr(repo, "_pool"):
+            from tokens.repository import PostgresTokenRepository
+            token_repo = PostgresTokenRepository(repo._pool)
+        else:
+            from tokens.repository import InMemoryTokenRepository
+            token_repo = InMemoryTokenRepository()
+    from tokens.service import TokenService
+    token_service = TokenService(token_repo)
+
     manager = TradingManager(cfg=cfg, repo=repo, vault=vault, health=health, feed=feed,
                              broker_factory=broker_factory, clock=clock, reconnect_base=reconnect_base,
-                             notifier=notifier)
+                             notifier=notifier, token_service=token_service)
 
     async def sink(user_id: str, tokens: dict[str, str], meta: dict[str, Any]) -> list[str]:
         derived = set(meta.get("derived", []))
@@ -119,4 +132,4 @@ def build_runtime(cfg: Config, *, repo: Repository | None = None, keyring: KeyRi
                                  new_headless=cfg.chromium_new_headless)
 
     handshakes = HandshakeManager(cfg, backend_factory or default_backend, sink, clock, on_failure=notifier.send)
-    return Runtime(cfg, repo, vault, health, feed, manager, handshakes, notifier)
+    return Runtime(cfg, repo, vault, health, feed, manager, handshakes, notifier, token_service)

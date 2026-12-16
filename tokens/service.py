@@ -671,3 +671,6 @@ class TokenService:
     async def get_reservation(self, sequence_id: str) -> TokenReservation | None:
         """Lookup an existing token reservation by sequence ID."""
         return await self.repo.get_reservation(sequence_id)
+    async def list_pending_reservations(self, user_id: str) -> list[TokenReservation]:
+        """List all currently pending reservations for a given user."""
+        return await self.repo.list_pending_reservations(user_id)

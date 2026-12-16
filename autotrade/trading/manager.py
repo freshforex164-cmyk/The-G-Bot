@@ -51,9 +51,10 @@ class TradingManager:
     def __init__(self, *, cfg: Config, repo: Repository, vault: TokenVault, health: SessionHealth,
                  feed: SharedMarketFeed, broker_factory: Callable[[str], BrokerClient],
                  risk: RiskManager | None = None, clock: Clock | None = None,
-                 reconnect_base: float = 2.0, notifier: Any = None):
+                 reconnect_base: float = 2.0, notifier: Any = None, token_service: Any = None):
         self._reconnect_base = reconnect_base
         self._notifier = notifier
+        self.token_service = token_service
         self.cfg, self.repo, self.vault, self.health, self.feed = cfg, repo, vault, health, feed
         self._factory = broker_factory
         self._risk = risk or RiskManager()
@@ -129,7 +130,8 @@ class TradingManager:
                                     broker_factory=self._factory, risk=self._risk, clock=self._clock,
                                     is_halted=lambda: self.halted, reconnect_base=self._reconnect_base,
                                     notifier=self._notifier, on_session_expired=self._on_session_expired,
-                                    adopt=lambda k, u=user_id: self._balances.take(u, k))
+                                    adopt=lambda k, u=user_id: self._balances.take(u, k),
+                                    token_service=self.token_service)
                 worker.apply_settings(s)
                 self._workers[user_id] = worker
                 task = asyncio.create_task(worker.run(), name=f"worker:{user_id}")

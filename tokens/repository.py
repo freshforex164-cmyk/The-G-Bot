@@ -22,6 +22,7 @@ class TokenRepository(Protocol):
     async def get_balance(self, user_id: str) -> TokenBalance | None: ...
     async def save_balance(self, balance: TokenBalance) -> TokenBalance: ...
     async def get_reservation(self, sequence_id: str) -> TokenReservation | None: ...
+    async def list_pending_reservations(self, user_id: str) -> list[TokenReservation]: ...
     async def save_reservation(self, reservation: TokenReservation) -> TokenReservation: ...
     async def update_reservation_meta(self, sequence_id: str, meta: dict[str, Any]) -> None: ...
     async def insert_ledger_entry(self, entry: LedgerEntry) -> LedgerEntry: ...
@@ -60,6 +61,14 @@ class InMemoryTokenRepository:
     async def save_balance(self, balance: TokenBalance) -> TokenBalance:
         self._balances[balance.user_id] = copy.deepcopy(balance)
         return copy.deepcopy(balance)
+
+    async def list_pending_reservations(self, user_id: str) -> list[TokenReservation]:
+        from .models import ReservationStatus
+        return [
+            copy.deepcopy(r)
+            for r in self._reservations.values()
+            if r.user_id == user_id and r.status == ReservationStatus.PENDING
+        ]
 
     async def get_reservation(self, sequence_id: str) -> TokenReservation | None:
         res = self._reservations.get(sequence_id)
@@ -243,6 +252,37 @@ class PostgresTokenRepository:
                 released_at=row[11],
                 meta=row[12] if isinstance(row[12], dict) else json.loads(row[12] or "{}"),
             )
+    async def list_pending_reservations(self, user_id: str) -> list[TokenReservation]:
+        async with self._pool.connection() as conn:
+            cur = await conn.execute(
+                """
+                SELECT id, user_id, sequence_id, amount, daily_free_amount, purchased_amount,
+                       referral_amount, status, created_at, updated_at, finalized_at, released_at, meta
+                FROM token_reservations
+                WHERE user_id = %s AND status = 'pending'
+                ORDER BY created_at ASC
+                """,
+                (user_id,),
+            )
+            rows = await cur.fetchall()
+            return [
+                TokenReservation(
+                    id=row[0],
+                    user_id=row[1],
+                    sequence_id=row[2],
+                    amount=int(row[3]),
+                    daily_free_amount=int(row[4]),
+                    purchased_amount=int(row[5]),
+                    referral_amount=int(row[6]),
+                    status=row[7],
+                    created_at=row[8],
+                    updated_at=row[9],
+                    finalized_at=row[10],
+                    released_at=row[11],
+                    meta=row[12] if isinstance(row[12], dict) else json.loads(row[12] or "{}"),
+                )
+                for row in rows
+            ]
 
     async def save_reservation(self, reservation: TokenReservation) -> TokenReservation:
         meta_json = json.dumps(reservation.meta or {})
