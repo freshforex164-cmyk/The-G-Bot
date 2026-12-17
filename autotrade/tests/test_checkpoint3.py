@@ -43,7 +43,7 @@ class MartingaleTests(unittest.TestCase):
         self.assertEqual(run(MG, ["loss", "loss", "win"]), [1.0, 2.0, 4.0, 1.0])
 
     def test_timeout_never_escalates(self):
-        self.assertEqual(run(MG, ["loss", "unknown", "loss"]), [1.0, 2.0, 1.0, 2.0])
+        self.assertEqual(run(MG, ["loss", "unknown", "loss"]), [1.0, 2.0, 2.0, 4.0])
 
     def test_draw_keeps_the_step(self):
         self.assertEqual(run(MG, ["loss", "draw", "loss"]), [1.0, 2.0, 2.0, 4.0])

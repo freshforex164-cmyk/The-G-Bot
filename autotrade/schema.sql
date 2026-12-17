@@ -91,6 +91,42 @@ create table if not exists autotrade_audit (
 );
 create index if not exists autotrade_audit_user on autotrade_audit (user_id, created_at desc);
 
+create table if not exists autotrade_martingale_sequences (
+  sequence_id              text          primary key,
+  user_id                  text          not null,
+  mode                     text          not null check (mode in ('demo','live')),
+  asset                    text          not null,
+  base_stake               numeric(12,2) not null,
+  current_step             integer       not null default 0,
+  current_stake            numeric(12,2) not null,
+  status                   text          not null default 'IDLE'
+                           check (status in (
+                             'IDLE',
+                             'INITIAL_TRADE_OPEN',
+                             'RECOVERY_PENDING',
+                             'RECOVERY_TRADE_OPEN',
+                             'COMPLETED_SUCCESS',
+                             'COMPLETED_LOSS',
+                             'SETTLEMENT_UNKNOWN',
+                             'PAUSED'
+                           )),
+  initial_client_ref       text,
+  recovery_client_refs     jsonb         not null default '[]'::jsonb,
+  initial_broker_trade_id  text,
+  recovery_broker_trade_ids jsonb        not null default '[]'::jsonb,
+  accumulated_pnl          numeric(12,2) not null default 0.00,
+  last_confirmed_outcome   text          check (last_confirmed_outcome in ('win','loss','draw','unknown')),
+  recovery_pending         boolean       not null default false,
+  direction                text          not null check (direction in ('CALL','PUT')),
+  meta                     jsonb         not null default '{}'::jsonb,
+  created_at               timestamptz   not null default now(),
+  updated_at               timestamptz   not null default now()
+);
+create index if not exists autotrade_martingale_seq_user on autotrade_martingale_sequences (user_id, status);
+create index if not exists autotrade_martingale_seq_active on autotrade_martingale_sequences (user_id) where status in ('INITIAL_TRADE_OPEN','RECOVERY_PENDING','RECOVERY_TRADE_OPEN','SETTLEMENT_UNKNOWN','PAUSED');
+alter table autotrade_martingale_sequences enable row level security;
+
+
 -- Lock the tables down for API roles (no-ops where those roles do not exist).
 alter table autotrade_credentials enable row level security;
 alter table autotrade_settings    enable row level security;
@@ -103,7 +139,7 @@ declare r text;
 begin
   foreach r in array array['anon','authenticated'] loop
     if exists (select 1 from pg_roles where rolname = r) then
-      execute format('revoke all on autotrade_credentials, autotrade_settings, autotrade_trades, autotrade_bot_state, autotrade_audit, autotrade_balances from %I', r);
+      execute format('revoke all on autotrade_credentials, autotrade_settings, autotrade_trades, autotrade_bot_state, autotrade_audit, autotrade_balances, autotrade_martingale_sequences from %I', r);
     end if;
   end loop;
 end $$;

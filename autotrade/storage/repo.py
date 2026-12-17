@@ -7,7 +7,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import Any, Protocol
 
-from ..trading.models import TradeRecord, TradingSettings
+from ..trading.models import MartingaleSequenceRecord, MartingaleStatus, TradeRecord, TradingSettings
 from ..trading.shadow import ShadowRecord
 from ..trading.experiment import ExperimentConfig
 from lab_diagnostics import traced
@@ -67,6 +67,11 @@ class Repository(Protocol):
     async def audit(self, user_id: str | None, event: str, detail: dict[str, Any]) -> None: ...
     async def get_lab_baseline(self, user_id: str, experiment_id: str | None = None) -> float | None: ...
     async def save_lab_baseline(self, user_id: str, experiment_id: str | None, timestamp: float) -> None: ...
+    # Martingale sequence persistence
+    async def save_martingale_sequence(self, seq: MartingaleSequenceRecord) -> None: ...
+    async def get_martingale_sequence(self, sequence_id: str) -> MartingaleSequenceRecord | None: ...
+    async def get_active_martingale_sequence(self, user_id: str, mode: str | None = None) -> MartingaleSequenceRecord | None: ...
+    async def update_martingale_sequence(self, sequence_id: str, **changes: Any) -> None: ...
     # Strategy Lab & Shadow records
     async def insert_shadow_trade(self, record: ShadowRecord) -> None: ...
     async def update_shadow_trade(self, record_id: str, **changes: Any) -> None: ...
@@ -108,6 +113,7 @@ class InMemoryRepository:
         self.shadow_records: list[ShadowRecord] = []
         self.experiments: dict[str, ExperimentConfig] = {}
         self.lab_baselines: dict[tuple[str, str], float] = {}
+        self.martingale_sequences: dict[str, MartingaleSequenceRecord] = {}
 
     async def upsert_credential(self, row: CredentialRow) -> None:
         self.credentials[(row.user_id, row.kind)] = copy.deepcopy(row)
@@ -233,3 +239,30 @@ class InMemoryRepository:
     @traced("DATABASE")
     async def save_lab_baseline(self, user_id, experiment_id, timestamp):
         self.lab_baselines[(user_id, experiment_id or "")] = timestamp
+
+    # Martingale sequence persistence
+    async def save_martingale_sequence(self, seq: MartingaleSequenceRecord) -> None:
+        self.martingale_sequences[seq.sequence_id] = copy.deepcopy(seq)
+
+    async def get_martingale_sequence(self, sequence_id: str) -> MartingaleSequenceRecord | None:
+        seq = self.martingale_sequences.get(sequence_id)
+        return copy.deepcopy(seq) if seq else None
+
+    async def get_active_martingale_sequence(self, user_id: str, mode: str | None = None) -> MartingaleSequenceRecord | None:
+        active_statuses = {
+            MartingaleStatus.INITIAL_TRADE_OPEN,
+            MartingaleStatus.RECOVERY_PENDING,
+            MartingaleStatus.RECOVERY_TRADE_OPEN,
+            MartingaleStatus.SETTLEMENT_UNKNOWN,
+            MartingaleStatus.PAUSED,
+        }
+        for seq in reversed(list(self.martingale_sequences.values())):
+            if seq.user_id == user_id and (mode is None or seq.mode == mode) and seq.status in active_statuses:
+                return copy.deepcopy(seq)
+        return None
+
+    async def update_martingale_sequence(self, sequence_id: str, **changes: Any) -> None:
+        seq = self.martingale_sequences.get(sequence_id)
+        if seq:
+            for k, v in changes.items():
+                setattr(seq, k, copy.deepcopy(v) if isinstance(v, (list, dict)) else v)

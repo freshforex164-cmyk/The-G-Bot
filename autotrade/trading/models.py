@@ -207,3 +207,77 @@ class TradeRecord:
     opened_at: datetime | None = None
     settled_at: datetime | None = None
     error: str | None = None
+
+
+class MartingaleStatus:
+    IDLE = "IDLE"
+    INITIAL_TRADE_OPEN = "INITIAL_TRADE_OPEN"
+    RECOVERY_PENDING = "RECOVERY_PENDING"
+    RECOVERY_TRADE_OPEN = "RECOVERY_TRADE_OPEN"
+    COMPLETED_SUCCESS = "COMPLETED_SUCCESS"
+    COMPLETED_LOSS = "COMPLETED_LOSS"
+    SETTLEMENT_UNKNOWN = "SETTLEMENT_UNKNOWN"
+    PAUSED = "PAUSED"
+
+
+@dataclass
+class MartingaleSequenceRecord:
+    sequence_id: str
+    user_id: str
+    mode: str                          # demo | live
+    asset: str
+    base_stake: float
+    current_step: int = 0             # 0, 1, 2
+    current_stake: float = 1.0
+    status: str = MartingaleStatus.IDLE
+    initial_client_ref: str | None = None
+    recovery_client_refs: list[str] = field(default_factory=list)
+    initial_broker_trade_id: str | None = None
+    recovery_broker_trade_ids: list[str] = field(default_factory=list)
+    accumulated_pnl: float = 0.0
+    last_confirmed_outcome: str | None = None
+    recovery_pending: bool = False
+    direction: str = "CALL"            # original / recovery direction
+    meta: dict[str, Any] = field(default_factory=dict)
+    created_at: datetime | None = None
+    updated_at: datetime | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+    def __getitem__(self, item: str) -> Any:
+        if item == "id":
+            return self.sequence_id
+        if item == "step":
+            return self.current_step
+        return getattr(self, item)
+
+    def __setitem__(self, item: str, value: Any) -> None:
+        if item == "id":
+            self.sequence_id = value
+        elif item == "step":
+            self.current_step = value
+        else:
+            setattr(self, item, value)
+
+    def get(self, item: str, default: Any = None) -> Any:
+        if item == "id":
+            return self.sequence_id
+        if item == "step":
+            return self.current_step
+        return getattr(self, item, default)
+
+    def __contains__(self, item: str) -> bool:
+        if item in ("id", "step"):
+            return True
+        return hasattr(self, item)
+
+    def keys(self) -> list[str]:
+        return [
+            "id", "sequence_id", "user_id", "mode", "asset", "base_stake",
+            "current_step", "step", "current_stake", "status", "accumulated_pnl",
+            "last_confirmed_outcome", "recovery_pending", "direction"
+        ]
+
+    def __iter__(self):
+        return iter(self.keys())

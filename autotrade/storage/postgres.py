@@ -8,7 +8,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from ..trading.models import TradeRecord, TradingSettings
+from ..trading.models import MartingaleSequenceRecord, MartingaleStatus, TradeRecord, TradingSettings
 from ..trading.shadow import ShadowRecord
 from ..trading.experiment import ExperimentConfig
 from lab_diagnostics import traced
@@ -20,6 +20,41 @@ log = logging.getLogger("autotrade.postgres")
 # Always applied at start-up (idempotent), even without AUTOTRADE_APPLY_SCHEMA, so tables added after the
 # first deploy exist on databases that were set up earlier.
 MIGRATIONS = """
+
+create table if not exists autotrade_martingale_sequences (
+  sequence_id              text          primary key,
+  user_id                  text          not null,
+  mode                     text          not null check (mode in ('demo','live')),
+  asset                    text          not null,
+  base_stake               numeric(12,2) not null,
+  current_step             integer       not null default 0,
+  current_stake            numeric(12,2) not null,
+  status                   text          not null default 'IDLE'
+                           check (status in (
+                             'IDLE',
+                             'INITIAL_TRADE_OPEN',
+                             'RECOVERY_PENDING',
+                             'RECOVERY_TRADE_OPEN',
+                             'COMPLETED_SUCCESS',
+                             'COMPLETED_LOSS',
+                             'SETTLEMENT_UNKNOWN',
+                             'PAUSED'
+                           )),
+  initial_client_ref       text,
+  recovery_client_refs     jsonb         not null default '[]'::jsonb,
+  initial_broker_trade_id  text,
+  recovery_broker_trade_ids jsonb        not null default '[]'::jsonb,
+  accumulated_pnl          numeric(12,2) not null default 0.00,
+  last_confirmed_outcome   text          check (last_confirmed_outcome in ('win','loss','draw','unknown')),
+  recovery_pending         boolean       not null default false,
+  direction                text          not null check (direction in ('CALL','PUT')),
+  meta                     jsonb         not null default '{}'::jsonb,
+  created_at               timestamptz   not null default now(),
+  updated_at               timestamptz   not null default now()
+);
+create index if not exists autotrade_martingale_seq_user on autotrade_martingale_sequences (user_id, status);
+create index if not exists autotrade_martingale_seq_active on autotrade_martingale_sequences (user_id) where status in ('INITIAL_TRADE_OPEN','RECOVERY_PENDING','RECOVERY_TRADE_OPEN','SETTLEMENT_UNKNOWN','PAUSED');
+alter table autotrade_martingale_sequences enable row level security;
 create table if not exists autotrade_lab_baselines (
   user_id text not null,
   experiment_id text not null default '',
@@ -192,6 +227,45 @@ def _shadow_record(r) -> ShadowRecord:
         settlement_price=float(r[9]) if r[9] is not None else None,
         hypothetical_outcome=r[10], status=r[11], data_quality=r[12],
         reason=r[13], meta=r[14] or {}, settled_at=r[15]
+    )
+
+
+
+
+_MARTINGALE_SELECT = """sequence_id, user_id, mode, asset, base_stake, current_step, current_stake,
+                         status, initial_client_ref, recovery_client_refs, initial_broker_trade_id,
+                         recovery_broker_trade_ids, accumulated_pnl, last_confirmed_outcome,
+                         recovery_pending, direction, meta, created_at, updated_at"""
+
+_MARTINGALE_COLUMNS = frozenset({
+    "user_id", "mode", "asset", "base_stake", "current_step", "current_stake",
+    "status", "initial_client_ref", "recovery_client_refs", "initial_broker_trade_id",
+    "recovery_broker_trade_ids", "accumulated_pnl", "last_confirmed_outcome",
+    "recovery_pending", "direction", "meta", "updated_at"
+})
+
+
+def _martingale_seq(r: tuple) -> MartingaleSequenceRecord:
+    return MartingaleSequenceRecord(
+        sequence_id=r[0],
+        user_id=r[1],
+        mode=r[2],
+        asset=r[3],
+        base_stake=float(r[4]),
+        current_step=int(r[5]),
+        current_stake=float(r[6]),
+        status=r[7],
+        initial_client_ref=r[8],
+        recovery_client_refs=r[9] if isinstance(r[9], list) else json.loads(r[9] or "[]"),
+        initial_broker_trade_id=r[10],
+        recovery_broker_trade_ids=r[11] if isinstance(r[11], list) else json.loads(r[11] or "[]"),
+        accumulated_pnl=float(r[12]),
+        last_confirmed_outcome=r[13],
+        recovery_pending=bool(r[14]),
+        direction=r[15],
+        meta=r[16] if isinstance(r[16], dict) else json.loads(r[16] or "{}"),
+        created_at=r[17],
+        updated_at=r[18],
     )
 
 
@@ -502,3 +576,67 @@ class PostgresRepository:
     @traced("DATABASE")
     async def save_lab_baseline(self, user_id, experiment_id, timestamp):
         await self._exec("insert into autotrade_lab_baselines (user_id, experiment_id, baseline_at) values (%s,%s,to_timestamp(%s)) on conflict (user_id, experiment_id) do update set baseline_at=excluded.baseline_at", (user_id, experiment_id or "", timestamp))
+
+    # Martingale sequence persistence ---------------------------------------------------------
+    async def save_martingale_sequence(self, seq: MartingaleSequenceRecord) -> None:
+        await self._exec(
+            """insert into autotrade_martingale_sequences (
+                   sequence_id, user_id, mode, asset, base_stake, current_step, current_stake,
+                   status, initial_client_ref, recovery_client_refs, initial_broker_trade_id,
+                   recovery_broker_trade_ids, accumulated_pnl, last_confirmed_outcome,
+                   recovery_pending, direction, meta, created_at, updated_at
+               ) values (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,coalesce(%s, now()),coalesce(%s, now()))
+               on conflict (sequence_id) do update set
+                   current_step=excluded.current_step,
+                   current_stake=excluded.current_stake,
+                   status=excluded.status,
+                   initial_client_ref=coalesce(excluded.initial_client_ref, autotrade_martingale_sequences.initial_client_ref),
+                   recovery_client_refs=excluded.recovery_client_refs,
+                   initial_broker_trade_id=coalesce(excluded.initial_broker_trade_id, autotrade_martingale_sequences.initial_broker_trade_id),
+                   recovery_broker_trade_ids=excluded.recovery_broker_trade_ids,
+                   accumulated_pnl=excluded.accumulated_pnl,
+                   last_confirmed_outcome=excluded.last_confirmed_outcome,
+                   recovery_pending=excluded.recovery_pending,
+                   direction=excluded.direction,
+                   meta=excluded.meta,
+                   updated_at=now()""",
+            (seq.sequence_id, seq.user_id, seq.mode, seq.asset, seq.base_stake, seq.current_step,
+             seq.current_stake, seq.status, seq.initial_client_ref, json.dumps(seq.recovery_client_refs),
+             seq.initial_broker_trade_id, json.dumps(seq.recovery_broker_trade_ids), seq.accumulated_pnl,
+             seq.last_confirmed_outcome, seq.recovery_pending, seq.direction, json.dumps(seq.meta),
+             seq.created_at, seq.updated_at)
+        )
+
+    async def get_martingale_sequence(self, sequence_id: str) -> MartingaleSequenceRecord | None:
+        rows = await self._all(
+            f"select {_MARTINGALE_SELECT} from autotrade_martingale_sequences where sequence_id=%s",
+            (sequence_id,)
+        )
+        return _martingale_seq(rows[0]) if rows else None
+
+    async def get_active_martingale_sequence(self, user_id: str, mode: str | None = None) -> MartingaleSequenceRecord | None:
+        rows = await self._all(
+            f"""select {_MARTINGALE_SELECT} from autotrade_martingale_sequences
+                where user_id=%s and (%s::text is null or mode=%s)
+                  and status in ('INITIAL_TRADE_OPEN', 'RECOVERY_PENDING', 'RECOVERY_TRADE_OPEN', 'SETTLEMENT_UNKNOWN', 'PAUSED')
+                order by updated_at desc limit 1""",
+            (user_id, mode, mode)
+        )
+        return _martingale_seq(rows[0]) if rows else None
+
+    async def update_martingale_sequence(self, sequence_id: str, **changes: Any) -> None:
+        cols = [c for c in changes if c in _MARTINGALE_COLUMNS]
+        if not cols:
+            return
+        vals = []
+        for c in cols:
+            v = changes[c]
+            if c in ("recovery_client_refs", "recovery_broker_trade_ids", "meta") and isinstance(v, (list, dict)):
+                vals.append(json.dumps(v))
+            else:
+                vals.append(v)
+        sets = ", ".join(f"{c}=%s" for c in cols)
+        await self._exec(
+            f"update autotrade_martingale_sequences set {sets}, updated_at=now() where sequence_id=%s",
+            tuple(vals) + (sequence_id,)
+        )
