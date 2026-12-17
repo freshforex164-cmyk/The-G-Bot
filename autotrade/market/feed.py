@@ -109,7 +109,37 @@ class SharedMarketFeed:
         self._listeners.discard(ev)
 
     def status(self) -> dict:
-        return {"state": self.state, "symbols": sorted(self._refs), "listeners": len(self._listeners)}
+        now = self._clock.monotonic()
+        has_recent_ticks = any(now - t.received_at <= 15.0 for t in self._ticks.values()) if self._ticks else False
+        num_symbols = len(self._refs)
+        num_listeners = len(self._listeners)
+
+        if self.state == "unconfigured":
+            health_state = "SESSION_MISSING"
+        elif self.state == "rejected":
+            health_state = "AUTHENTICATION_FAILED"
+        elif self.state == "reconnecting":
+            health_state = "BROKER_CONNECTING"
+        elif self.state == "connected":
+            if num_symbols == 0 or num_listeners == 0:
+                health_state = "BROKER_CONNECTED"
+            elif not has_recent_ticks:
+                health_state = "FEED_CONNECTED_NO_TICKS"
+            else:
+                health_state = "FEED_HEALTHY"
+        else:
+            health_state = "BROKER_CONNECTED" if self._broker is not None else "SESSION_CONFIGURED"
+
+        market_data_ready = (health_state == "FEED_HEALTHY")
+
+        return {
+            "state": self.state,
+            "health_state": health_state,
+            "symbols": sorted(self._refs),
+            "listeners": num_listeners,
+            "market_data_ready": market_data_ready,
+            "receiving_ticks": has_recent_ticks,
+        }
 
     async def aclose(self) -> None:
         for t in list(self._tasks.values()):

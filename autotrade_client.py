@@ -245,6 +245,19 @@ class AutotradeClient:
         h = await self.health(timeout=timeout)
         return bool(h and h.get("ok"))
 
+    async def is_feed_ready(self, timeout: float = 3.0) -> bool:
+        """True only when API is reachable AND market data feed is confirmed ready."""
+        h = await self.health(timeout=timeout)
+        if not h or not h.get("ok"):
+            return False
+        if "market_data_ready" in h:
+            return bool(h["market_data_ready"])
+        feed = h.get("feed") or {}
+        return (
+            feed.get("health_state") == "FEED_HEALTHY"
+            or (feed.get("state") == "connected" and len(feed.get("symbols", [])) > 0 and feed.get("listeners", 0) > 0)
+        )
+
     async def wait_until_ready(self, timeout: float = 15.0) -> bool:
         start = time.monotonic()
         while time.monotonic() - start < timeout:

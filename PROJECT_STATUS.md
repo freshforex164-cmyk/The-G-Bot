@@ -229,3 +229,19 @@
 - **Automated Verification**:
   - Added test suites `tests/test_trade_suitability_engine.py` (17 tests), `tests/test_martingale_suitability_assessment.py` (14 tests), and `tests/test_tse_msa_integration.py` (8 tests).
   - Full repository test suites passing: 439 passed in `tests/`, 355 passed in `autotrade/tests/` (794 total passed, 4 skipped, 46 subtests passed, 0 failures, 0 regressions).
+
+## Stage 5 — Definitive Pocket Option Connection and Feed Recovery (2026-12-17)
+- **Accurate Exception Classification (`broker/pocket_option.py`)**:
+  - Differentiated authentication errors from network, timeout, and feed/subscription failures; unexpected SDK errors no longer falsely invalidate credentials.
+  - Added backward-compatibility aliases `PocketOptionAuthenticationErro` and `PocketOptionConnectionErro` preventing NameError.
+- **Connection Lifecycle & Concurrency (`broker/pocket_option.py`)**:
+  - Guarded connection initialization with `asyncio.Lock` to prevent duplicate clients and overlapping reconnects.
+  - Bounded session confirmation deadline; never silently proceeds on unconfirmed sessions; verifies responsiveness post-asset loading.
+- **Account & Session Vault Integrity (`autotrade/api/app.py`, `autotrade/trading/worker.py`)**:
+  - Demo and Real sessions strictly isolated without silent cross-fallback.
+  - Derived `with_kind()` companion tokens independently verified before activation; existing vault credentials protected from overwrite.
+- **Truthful Readiness & Health Reporting (`autotrade/market/feed.py`, `autotrade/api/app.py`, `autotrade_client.py`, `main.py`, `telegram_core.py`)**:
+  - Distinct API HTTP availability (`ok=True`) from live trading market-data readiness (`market_data_ready=True`, `FEED_HEALTHY`).
+  - Telegram setup screen truthfully distinguishes pairing stored from verified live broker balance.
+- **Automated Verification**:
+  - 17 regression tests in `tests/test_stage5_connection_recovery.py`. Full suite: 1,082 passed, 4 skipped, 46 subtests passed, 0 failures.

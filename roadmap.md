@@ -96,3 +96,13 @@ Strategy/filter changes are outside this UI-only request.
 - [x] Vault session preservation: transient network errors during pairing do not mark tokens expired.
 - [x] Comprehensive test suite covering all 20 required verification scenarios (tests/test_broker_connectivity_and_health.py).
 - [ ] Live VPS/Telegram/broker validation: NOT RUN (requires operator deployment).
+## Stage 5 — Definitive Pocket Option Connection and Feed Recovery
+- [x] Correct exception classification in broker/pocket_option.py: explicit authentication errors separated from connection, network, and feed/subscription failures.
+- [x] Reliable connection lifecycle: bounded session confirmation deadline, responsive check after asset loading, and leak-free client shutdown.
+- [x] Exception-name misspelling repair with backward-compatibility aliases (PocketOptionAuthenticationErro, PocketOptionConnectionErro).
+- [x] Concurrency protection: prevent duplicate connection tasks and overlapping reconnect attempts via asyncio.Lock.
+- [x] Session selection integrity: strict Demo and Real session isolation without silent cross-fallback.
+- [x] Vault companion protection: derived with_kind() sessions verified independently before activation; existing stored credentials preserved without overwrite.
+- [x] Truthful readiness & health reporting: distinct API availability (ok=true) from live market data streaming (market_data_ready=true, FEED_HEALTHY).
+- [x] Comprehensive 17-scenario regression test suite in tests/test_stage5_connection_recovery.py.
+- [ ] Live Oracle VPS, Telegram, and Pocket Option broker verification: NOT RUN (requires operator deployment).

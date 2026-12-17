@@ -1022,7 +1022,7 @@ class TelegramCommandHandler:
         balance = state["balance"]
         balance_line = f"Balance: ${balance:,.2f}" if balance is not None else "Balance: checked before you start"
         text = (f"{notice}🤖 <b>Auto-Trade setup</b> · {name}\n"
-                f"Account: <b>{account}</b> (connected ✅)\n{balance_line}\n"
+                f"Account: <b>{account}</b> ({("connected ✅" if balance is not None else "paired (balance pending)")})\n{balance_line}\n"
                 f"Trade amount: <b>${stake:.2f}</b>\n"
                 f"Trade mode: <b>{'Martingale (2x, 4x, then reset)' if smode == 'martingale' else 'Fixed'}</b>\n"
                 f"Stop Balance: {_stop_balance_text(settings.get('stop_balance'))}\n\n"

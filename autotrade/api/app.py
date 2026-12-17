@@ -337,8 +337,18 @@ def create_app(rt: Runtime, auth: Callable[..., Principal] | None = None, *,
 
     @app.get("/healthz")
     async def healthz() -> dict[str, Any]:
-        return {"ok": True, "feed": rt.feed.status(), "halted": rt.manager.halted,
-                "memory": container_memory()}       # MB numbers only: shows how close the 512 MB cap is
+        feed_st = rt.feed.status()
+        is_ready = bool(feed_st.get("market_data_ready", False))
+        return {
+            "ok": True,
+            "api_status": "available",
+            "market_data_ready": is_ready,
+            "feed_healthy": feed_st.get("health_state") == "FEED_HEALTHY",
+            "connection_health": feed_st.get("health_state", "UNKNOWN"),
+            "feed": feed_st,
+            "halted": rt.manager.halted,
+            "memory": container_memory(),
+        }
 
     @app.get("/login", response_class=HTMLResponse)
     async def login_page() -> HTMLResponse:
@@ -671,9 +681,9 @@ def create_app(rt: Runtime, auth: Callable[..., Principal] | None = None, *,
         await rt.vault.store(user_id, target_kind, raw, {"method": "pair", "derived": False})
         saved_kinds = [target_kind]
 
-        # Automatically populate companion slot (e.g. Demo when Real is paired) if not already active
+        # Automatically populate companion slot (e.g. Demo when Real is paired) ONLY if slot is completely empty
         existing_comp = await rt.repo.get_credential(user_id, companion_kind)
-        if (existing_comp is None or existing_comp.status != "active") and companion_raw:
+        if existing_comp is None and companion_raw:
             try:
                 await rt.vault.store(user_id, companion_kind, companion_raw, {"method": "pair", "derived": True})
                 saved_kinds.append(companion_kind)
@@ -710,6 +720,16 @@ def create_app(rt: Runtime, auth: Callable[..., Principal] | None = None, *,
             if error_msg in ("session_expired", "session_unreadable"):
                 await rt.vault.mark_expired(user_id, target_kind, error_msg)
             await rt.repo.audit(user_id, "session_verification_failed", {"kind": target_kind, "error": error_msg})
+        # A derived companion session must not be treated as authenticated until the broker independently confirms it
+        if companion_kind in saved_kinds:
+            comp_info = results.get(companion_kind) or {}
+            comp_balance = comp_info.get("balance")
+            comp_err = comp_info.get("error")
+            if comp_err is None and comp_balance is not None:
+                await rt.vault.mark_valid(user_id, companion_kind)
+                await rt.repo.audit(user_id, "session_verified", {"kind": companion_kind, "balance": comp_balance})
+            else:
+                await rt.vault.mark_expired(user_id, companion_kind, comp_err or "companion_unverified")
         return {"ok": True, "stored": target_kind, "connected": connected, "balance": balance, "error": error_msg}
 
     @app.post("/auth/manual-session")

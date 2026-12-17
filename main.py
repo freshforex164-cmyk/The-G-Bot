@@ -17,6 +17,7 @@ from asset_rotation_sync import run_rotation_sync
 from autotrade_client import AutotradeClient, AutotradeRoster
 from autotrade_commands import AUTOTRADE_ADMIN_COMMANDS, AUTOTRADE_COMMANDS
 from broker.pocket_option import (
+    ConnectionHealthState,
     PocketOptionAuthenticationError,
     PocketOptionBroker,
     PocketOptionBrokerError,
@@ -695,10 +696,12 @@ async def run_serve() -> None:
         else:
             state = "starting"
         health_state = getattr(scanner, "connection_health", lambda: "UNKNOWN")()
+        feed_healthy = (health_state == ConnectionHealthState.FEED_HEALTHY)
         return {
             "ok": True,
             "scanner": state,
-            "feed_connected": scanner.broker.is_connected,
+            "feed_connected": bool(getattr(scanner.broker, "is_connected", False)),
+            "feed_healthy": feed_healthy,
             "pairs_scanning": len(scanner.pairs),
             "connection_health": health_state,
         }
@@ -764,9 +767,17 @@ async def run_serve() -> None:
             commit_tag = f" <code>({commit})</code>" if commit else ""
 
             # 1. Feed / Signal Engine status
+            health_state = getattr(scanner, "connection_health", lambda: "UNKNOWN")()
             feed_connected = bool(getattr(scanner.broker, "is_connected", False))
-            if feed_connected:
+            is_feed_healthy = (health_state == ConnectionHealthState.FEED_HEALTHY)
+            if is_feed_healthy:
                 signal_status = f"Streaming ({len(scanner.pairs)} pairs)"
+            elif health_state == ConnectionHealthState.FEED_CONNECTED_NO_TICKS:
+                signal_status = f"Subscribed ({len(scanner.pairs)} pairs, awaiting ticks)"
+            elif health_state == ConnectionHealthState.BROKER_CONNECTED:
+                signal_status = "Connected (initializing subscriptions)"
+            elif health_state == ConnectionHealthState.AUTHENTICATION_FAILED:
+                signal_status = "Authentication failed (session rejected)"
             else:
                 signal_status = "Connecting (retrying in background)"
 
@@ -774,8 +785,10 @@ async def run_serve() -> None:
             ssid_configured = bool(
                 os.getenv("PO_SSID", "").strip() or os.getenv("AUTOTRADE_FEED_SSID", "").strip()
             )
-            if feed_connected:
+            if is_feed_healthy:
                 session_status = f"Connected ({config.account_type()})"
+            elif feed_connected:
+                session_status = f"Authenticated ({config.account_type()})"
             elif ssid_configured:
                 session_status = "Configured (awaiting broker handshake)"
             else:
@@ -791,8 +804,10 @@ async def run_serve() -> None:
                     autotrade_status = "Unavailable / Starting (HTTP 8100)"
 
             # 4. Operational readiness
-            if feed_connected:
+            if is_feed_healthy:
                 readiness = "Ready (signals & auto-trade available)"
+            elif feed_connected:
+                readiness = "Broker connected, initializing market data"
             else:
                 readiness = "Telegram active; feed connecting in background"
 

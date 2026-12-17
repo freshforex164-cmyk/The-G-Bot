@@ -58,6 +58,11 @@ class PocketOptionOperationError(PocketOptionBrokerError):
     """Raised when a broker operation fails while the connection is healthy."""
 
 
+
+# Backward compatibility aliases for common misspellings
+PocketOptionAuthenticationErro = PocketOptionAuthenticationError
+PocketOptionConnectionErro = PocketOptionConnectionError
+
 class CandleHistoryUnavailable(PocketOptionBrokerError):
     """Raised when optional historical candle seeding is unavailable."""
 
@@ -108,6 +113,7 @@ class PocketOptionBroker:
         self._disconnected = False
         self._connection_generation = 0
         self._reconnect_lock = asyncio.Lock()
+        self._connect_lock = asyncio.Lock()
         self._health_state = ConnectionHealthState.BROKER_CONNECTING if self._ssid else ConnectionHealthState.SESSION_MISSING
         self._last_auth_error: str | None = None
 
@@ -125,67 +131,80 @@ class PocketOptionBroker:
         if self._closed:
             raise PocketOptionBrokerError("This broker client has already been closed.")
 
-        if self._client is not None:
-            if self.is_connected:
-                return
-            await self._mark_disconnected("connection was unavailable during connect")
-            await self._reconnect_with_backoff()
-            return
-
         if not self._ssid:
             self._health_state = ConnectionHealthState.SESSION_MISSING
             raise PocketOptionAuthenticationError(f"Missing {self.secret_name} session configuration.")
 
-        self._health_state = ConnectionHealthState.BROKER_CONNECTING
-        library_config = LibraryConfig(
-            terminal_logging=False,
-            connection_initialization_timeout_secs=int(
-                INITIAL_CONNECT_TIMEOUT_SECONDS
-            ),
-            timeout_secs=int(RECONNECT_CALL_TIMEOUT_SECONDS),
-        )
-        try:
-            client = await open_pocket_option(self._ssid, config=library_config, timeout=INITIAL_CONNECT_TIMEOUT_SECONDS)
-        except ValueError as exc:
+        # Upfront SSID format check: malformed sessions must fail immediately
+        if not (self._ssid.startswith('42["auth",') or self._ssid.startswith("42")):
             self._health_state = ConnectionHealthState.SESSION_INVALID
             raise PocketOptionAuthenticationError(
-                f"{self.secret_name} has an invalid SSID format ({exc})."
-            ) from None
-        except (TimeoutError, asyncio.TimeoutError, ConnectionError, OSError) as exc:
-            self._health_state = ConnectionHealthState.BROKER_CONNECTING
-            raise PocketOptionConnectionError(
-                f"Pocket Option connection timed out or failed during network handshake ({type(exc).__name__})."
-            ) from None
-        except Exception as exc:
-            self._health_state = ConnectionHealthState.AUTHENTICATION_FAILED
-            raise PocketOptionAuthenticationError(
-                f"Pocket Option could not initialize the configured session "
-                f"({type(exc).__name__}). Verify {self.secret_name} contains "
-                "the full current Pocket Option session."
-            ) from None
-
-        self._client = client
-
-        # Wait for session confirmation or explicit broker rejection
-        deadline = asyncio.get_running_loop().time() + min(5.0, INITIAL_CONNECT_TIMEOUT_SECONDS)
-        while asyncio.get_running_loop().time() < deadline:
-            raw_client = getattr(client, "client", None)
-            if raw_client is not None and raw_client.auth_error():
-                self._health_state = ConnectionHealthState.AUTHENTICATION_FAILED
-                self._last_auth_error = "broker rejected the session"
-                await self._shutdown_client()
-                raise PocketOptionAuthenticationError(
-                    f"Pocket Option rejected {self.secret_name}. The session is invalid or expired."
-                )
-            if client.is_ssid_valid():
-                break
-            await asyncio.sleep(0.1)
-
-        try:
-            await asyncio.wait_for(
-                client.wait_for_assets(timeout=INITIAL_CONNECT_TIMEOUT_SECONDS),
-                timeout=INITIAL_CONNECT_TIMEOUT_SECONDS + 2,
+                f"{self.secret_name} has an invalid SSID format. Expected auth frame beginning with 42."
             )
+
+        async with self._connect_lock:
+            if self._closed:
+                raise PocketOptionBrokerError("This broker client has already been closed.")
+
+            if self._client is not None:
+                if self.is_connected:
+                    is_resp = True
+                    if callable(getattr(self._client, "is_responsive", None)):
+                        try:
+                            is_resp = bool(self._client.is_responsive(max_silence=30.0))
+                        except Exception:
+                            is_resp = True
+                    if is_resp:
+                        return
+                await self._mark_disconnected("connection was unavailable during connect")
+                await self._reconnect_with_backoff()
+                return
+
+            self._health_state = ConnectionHealthState.BROKER_CONNECTING
+            library_config = LibraryConfig(
+                terminal_logging=False,
+                connection_initialization_timeout_secs=int(
+                    INITIAL_CONNECT_TIMEOUT_SECONDS
+                ),
+                timeout_secs=int(RECONNECT_CALL_TIMEOUT_SECONDS),
+            )
+            try:
+                client = await open_pocket_option(self._ssid, config=library_config, timeout=INITIAL_CONNECT_TIMEOUT_SECONDS)
+            except ValueError as exc:
+                self._health_state = ConnectionHealthState.SESSION_INVALID
+                raise PocketOptionAuthenticationError(
+                    f"{self.secret_name} has an invalid SSID format ({exc})."
+                ) from exc
+            except (TimeoutError, asyncio.TimeoutError, ConnectionError, OSError) as exc:
+                self._health_state = ConnectionHealthState.BROKER_CONNECTING
+                raise PocketOptionConnectionError(
+                    f"Pocket Option connection timed out or failed during network handshake ({type(exc).__name__})."
+                ) from exc
+            except Exception as exc:
+                self._health_state = ConnectionHealthState.BROKER_CONNECTING
+                raise PocketOptionConnectionError(
+                    f"Pocket Option could not initialize client connection ({type(exc).__name__})."
+                ) from exc
+
+            self._client = client
+
+            # Wait for explicit session confirmation or rejection from broker
+            deadline = asyncio.get_running_loop().time() + min(10.0, INITIAL_CONNECT_TIMEOUT_SECONDS)
+            confirmed = False
+            while asyncio.get_running_loop().time() < deadline:
+                raw_client = getattr(client, "client", None)
+                if raw_client is not None and raw_client.auth_error():
+                    self._health_state = ConnectionHealthState.AUTHENTICATION_FAILED
+                    self._last_auth_error = "broker rejected the session"
+                    await self._shutdown_client()
+                    raise PocketOptionAuthenticationError(
+                        f"Pocket Option rejected {self.secret_name}. The session is invalid or expired."
+                    )
+                if client.is_ssid_valid():
+                    confirmed = True
+                    break
+                await asyncio.sleep(0.1)
+
             raw_client = getattr(client, "client", None)
             if raw_client is not None and raw_client.auth_error():
                 self._health_state = ConnectionHealthState.AUTHENTICATION_FAILED
@@ -194,39 +213,75 @@ class PocketOptionBroker:
                 raise PocketOptionAuthenticationError(
                     f"Pocket Option rejected {self.secret_name}. The session is invalid or expired."
                 )
-            if not client.is_connected():
-                self._health_state = ConnectionHealthState.BROKER_CONNECTING
-                raise PocketOptionConnectionError("Pocket Option did not report a live connection.")
-        except asyncio.CancelledError:
-            await self._shutdown_client()
-            raise
-        except PocketOptionAuthenticationError:
-            await self._shutdown_client()
-            raise
-        except (TimeoutError, ConnectionError, OSError) as exc:
-            self._health_state = ConnectionHealthState.BROKER_CONNECTING
-            await self._shutdown_client()
-            raise PocketOptionConnectionError(
-                f"Pocket Option connection timed out while waiting for market assets ({type(exc).__name__})."
-            ) from None
-        except Exception as exc:
-            raw_client = getattr(client, "client", None)
-            if raw_client is not None and raw_client.auth_error():
-                self._health_state = ConnectionHealthState.AUTHENTICATION_FAILED
-                self._last_auth_error = "broker rejected the session"
-                await self._shutdown_client()
-                raise PocketOptionAuthenticationError(
-                    f"Pocket Option rejected {self.secret_name} ({type(exc).__name__})."
-                ) from None
-            self._health_state = ConnectionHealthState.BROKER_CONNECTING
-            await self._shutdown_client()
-            raise PocketOptionConnectionError(
-                f"Pocket Option could not finish connecting ({type(exc).__name__})."
-            ) from None
 
-        self._disconnected = False
-        self._health_state = ConnectionHealthState.BROKER_CONNECTED
-        logger.info("Connected to Pocket Option market data.")
+            if not confirmed:
+                self._health_state = ConnectionHealthState.BROKER_CONNECTING
+                await self._shutdown_client()
+                raise PocketOptionConnectionError(
+                    f"Pocket Option session confirmation timed out for {self.secret_name}."
+                )
+
+            # Session confirmed; now load market assets with bounded timeout
+            try:
+                await asyncio.wait_for(
+                    client.wait_for_assets(timeout=INITIAL_CONNECT_TIMEOUT_SECONDS),
+                    timeout=INITIAL_CONNECT_TIMEOUT_SECONDS + 2.0,
+                )
+                raw_client = getattr(client, "client", None)
+                if raw_client is not None and raw_client.auth_error():
+                    self._health_state = ConnectionHealthState.AUTHENTICATION_FAILED
+                    self._last_auth_error = "broker rejected the session"
+                    await self._shutdown_client()
+                    raise PocketOptionAuthenticationError(
+                        f"Pocket Option rejected {self.secret_name}. The session is invalid or expired."
+                    )
+                if not client.is_connected():
+                    self._health_state = ConnectionHealthState.BROKER_CONNECTING
+                    await self._shutdown_client()
+                    raise PocketOptionConnectionError("Pocket Option did not report a live connection.")
+
+                if callable(getattr(client, "is_responsive", None)):
+                    try:
+                        if not client.is_responsive(max_silence=30.0):
+                            self._health_state = ConnectionHealthState.BROKER_CONNECTING
+                            await self._shutdown_client()
+                            raise PocketOptionConnectionError("Pocket Option connection became unresponsive after loading assets.")
+                    except Exception as resp_exc:
+                        if isinstance(resp_exc, PocketOptionConnectionError):
+                            raise
+            except asyncio.CancelledError:
+                await self._shutdown_client()
+                raise
+            except PocketOptionAuthenticationError:
+                await self._shutdown_client()
+                raise
+            except PocketOptionConnectionError:
+                await self._shutdown_client()
+                raise
+            except (TimeoutError, asyncio.TimeoutError, ConnectionError, OSError) as exc:
+                self._health_state = ConnectionHealthState.BROKER_CONNECTING
+                await self._shutdown_client()
+                raise PocketOptionConnectionError(
+                    f"Pocket Option connection timed out while waiting for market assets ({type(exc).__name__})."
+                ) from exc
+            except Exception as exc:
+                raw_client = getattr(client, "client", None)
+                if raw_client is not None and raw_client.auth_error():
+                    self._health_state = ConnectionHealthState.AUTHENTICATION_FAILED
+                    self._last_auth_error = "broker rejected the session"
+                    await self._shutdown_client()
+                    raise PocketOptionAuthenticationError(
+                        f"Pocket Option rejected {self.secret_name} ({type(exc).__name__})."
+                    ) from exc
+                self._health_state = ConnectionHealthState.FEED_SUBSCRIPTION_FAILED
+                await self._shutdown_client()
+                raise PocketOptionConnectionError(
+                    f"Pocket Option could not finish loading assets ({type(exc).__name__})."
+                ) from exc
+
+            self._disconnected = False
+            self._health_state = ConnectionHealthState.BROKER_CONNECTED
+            logger.info("Connected to Pocket Option market data.")
 
     def _require_client(self) -> PocketOptionAsync:
         if self._client is None:
