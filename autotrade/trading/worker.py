@@ -321,11 +321,23 @@ class UserWorker:
 
     @property
     def sequence_protected(self) -> bool:
+        if self._sequence is not None:
+            status = getattr(self._sequence, "status", None) or (self._sequence.get("status") if isinstance(self._sequence, dict) else None)
+            terminal_statuses = (
+                MartingaleStatus.COMPLETED_SUCCESS,
+                MartingaleStatus.COMPLETED_LOSS,
+                "completed_success",
+                "entire_sequence_lost",
+                "expired",
+                "mrvc_invalidated",
+            )
+            if status in terminal_statuses:
+                return False
+            return True
         return (
-            self._sequence is not None
-            or self._martingale_active
+            self._martingale_active
             or self.stakes.step > 0
-            or self._recovery_pending is not None
+            or (self._recovery_pending is not None)
         )
 
     @property
@@ -352,7 +364,14 @@ class UserWorker:
 
     def assert_configuration_change(self, s: TradingSettings) -> None:
         if self.sequence_protected and s != self.settings:
-            raise SettingsError("An unresolved Martingale sequence owns its settings; stop it or wait for completion before changing settings.")
+            seq = self._sequence
+            asset = (getattr(seq, "asset", None) or (seq.get("asset") if isinstance(seq, dict) else None)) if seq else (self._selected_asset or "active asset")
+            step = (getattr(seq, "current_step", None) or (seq.get("step") if isinstance(seq, dict) else None)) if seq else self.stakes.step
+            status = (getattr(seq, "status", None) or (seq.get("status") if isinstance(seq, dict) else None)) if seq else "active"
+            raise SettingsError(
+                f"Cannot modify configuration: Martingale sequence is active on {asset} (step {step}, status {status}). "
+                "Wait for the sequence to complete or stop trading before changing settings."
+            )
         if self._execution_lock.locked() and s != self.settings:
             raise SettingsError("An execution or asset decision is in progress; retry the setting change shortly.")
         if self.experiment and s.mode != DEMO:
@@ -398,6 +417,11 @@ class UserWorker:
         previous = self.settings
         if previous.mode != s.mode:
             self.invalidate_balance_cache()
+        if s.stake_mode != "martingale" and previous.stake_mode == "martingale":
+            self._sequence = None
+            self._martingale_active = False
+            self.stakes.step = 0
+            self._recovery_pending = None
         if (previous.symbol_otc, previous.mode, previous.stake_mode, previous.effective_base_stake) != (
                 s.symbol_otc, s.mode, s.stake_mode, s.effective_base_stake):
             self._rotation_pending = self.rotation = None
@@ -885,11 +909,14 @@ class UserWorker:
     async def _try_trade(self, broker: BrokerClient, d: Decision, s: TradingSettings, symbols: tuple[str, ...],
                          *, pushed: bool = False, payout: int | None = None) -> None:
         async with self._execution_lock:
+            if self.status == WorkerStatus.PAUSED:
+                self._note("execution_paused")
+                return
             if self._rotation_pending or s != self.settings:
                 self._note('asset_rotation_pending')
                 return
             if not pushed and self._selected_asset and d.asset != self._selected_asset:
-                self._note('inactive_asset')
+                self._note('asset_not_active')
                 return
             recovery = d.meta.get("martingale_recovery") is True
             if self._selection_idle:
@@ -902,7 +929,10 @@ class UserWorker:
                     self._note("pre_switch_signal")
                     return
             if not recovery and self.sequence_protected:
-                self._note("martingale_in_progress")
+                if self._sequence and getattr(self._sequence, "status", None) == MartingaleStatus.SETTLEMENT_UNKNOWN:
+                    self._note("settlement_unknown")
+                else:
+                    self._note("martingale_in_progress")
                 return
             if recovery and self._sequence:
                 if d.meta.get("sequence_id") != self._sequence["id"] or d.asset != self._sequence["asset"]:
@@ -1244,6 +1274,7 @@ class UserWorker:
                         updated_at=self._clock.utcnow(),
                     )
         except BrokerError as exc:
+            self._note("broker_order_rejected")
             self.last_broker_response = f"Broker rejected: {str(exc)[:64]}"
             await self._repo.update_trade(self.user_id, ref, status="failed", error=str(exc)[:200])
             self._alert(failed_text(asset=name, direction=d.direction, setup=d.reason or ""))
@@ -1251,6 +1282,7 @@ class UserWorker:
                 await self._token_service.release_reservation(sequence_id, reason=f"broker_rejected: {exc}")
             return
         except (Disconnected, RateLimited) as exc:
+            self._note("broker_not_connected")
             self.last_broker_response = f"Connection error: {type(exc).__name__}"
             # The broker may have accepted the order: never retry, flag for review.
             await self._repo.update_trade(self.user_id, ref, status="unknown", error=type(exc).__name__)
@@ -1280,6 +1312,7 @@ class UserWorker:
             "total_execution_ms": round((t_broker_ack - t_receipt) * 1000.0, 3),
         }
         meta["timing"] = timing
+        self._note("execution_submitted")
         self._spawn_balance_refresh(broker)
         setup = d.reason if d.reason and d.reason != "gbot_signal" else ""
         # Alert first (queued, never waits) so the chat hears about the trade the moment the broker accepts it.
@@ -1342,7 +1375,28 @@ class UserWorker:
         # Check if any open trade belongs to this sequence
         open_trades = await self._repo.open_trades(self.user_id)
         seq_open_trades = [t for t in open_trades if (t.meta or {}).get("sequence_id") == seq.sequence_id]
-        if seq_open_trades:
+        now_dt = self._clock.utcnow()
+        genuinely_open = None
+        for t in seq_open_trades:
+            opened = t.opened_at or t.created_at or now_dt
+            age_s = (now_dt - opened).total_seconds()
+            if age_s < (t.expiry_seconds or 60) + 30 and t.broker_trade_id:
+                genuinely_open = t
+                if t.client_ref not in self._trackers:
+                    self._spawn_tracker(
+                        broker, t.client_ref, t.broker_trade_id, t.stake, t.payout,
+                        max(10.0, float((t.expiry_seconds or 60) + 45 - age_s)),
+                        info={
+                            "mode": t.mode, "asset": str((t.meta or {}).get("asset_name") or t.asset),
+                            "asset_id": t.asset, "direction": t.direction, "setup": t.reason or "",
+                            "stake_step": (t.meta or {}).get("stake_step", seq.current_step),
+                            "original_direction": (t.meta or {}).get("original_direction", t.direction),
+                            "sequence_id": seq.sequence_id, "meta": t.meta or {}, "settings": self.settings,
+                        }
+                    )
+                break
+
+        if genuinely_open:
             return
 
         # No open trade currently running. Check the last trade in the sequence
@@ -1352,55 +1406,81 @@ class UserWorker:
             recent = await self._repo.recent_trades(self.user_id, 20, mode=mode)
             last_trade = next((t for t in recent if t.client_ref == last_ref), None)
 
-        if last_trade and last_trade.status in ("pending", "open", "unknown") and last_trade.broker_trade_id:
-            out = await self._reconcile_trade_outcome(broker, last_trade.broker_trade_id, max_retries=2, initial_timeout=5.0)
-            if out and out.result in ("win", "loss", "draw"):
-                profit = compute_profit(out, last_trade.stake, last_trade.payout)
-                await self._repo.update_trade(self.user_id, last_ref, status="settled", outcome=out.result, profit=profit, settled_at=self._clock.utcnow())
-                if out.result == "win":
-                    seq.status = MartingaleStatus.COMPLETED_SUCCESS
-                    seq.accumulated_pnl = round(seq.accumulated_pnl + (profit or 0.0), 2)
-                    seq.last_confirmed_outcome = "win"
+        outcome_res = None
+        profit_val = None
+
+        if last_trade:
+            if last_trade.status == "settled" and last_trade.outcome in ("win", "loss", "draw"):
+                outcome_res = last_trade.outcome
+                profit_val = last_trade.profit
+            elif last_trade.status in ("pending", "open", "unknown") and last_trade.broker_trade_id:
+                out = await self._reconcile_trade_outcome(broker, last_trade.broker_trade_id, max_retries=2, initial_timeout=5.0)
+                if out and out.result in ("win", "loss", "draw"):
+                    outcome_res = out.result
+                    profit_val = compute_profit(out, last_trade.stake, last_trade.payout)
+                    await self._repo.update_trade(self.user_id, last_ref, status="settled", outcome=out.result, profit=profit_val, settled_at=self._clock.utcnow())
+                elif out and out.result == "unknown":
+                    outcome_res = None
+            elif last_trade.status in ("pending", "open", "unknown") and not last_trade.broker_trade_id:
+                # Never acknowledged by broker: mark SETTLEMENT_UNKNOWN safely
+                seq.status = MartingaleStatus.SETTLEMENT_UNKNOWN
+                seq.recovery_pending = False
+                await self._repo.update_martingale_sequence(seq.sequence_id, status=seq.status, recovery_pending=False, updated_at=self._clock.utcnow())
+                self._note("settlement_unknown")
+                return
+
+        if outcome_res in ("win", "loss", "draw"):
+            if outcome_res == "win":
+                seq.status = MartingaleStatus.COMPLETED_SUCCESS
+                seq.accumulated_pnl = round(seq.accumulated_pnl + (profit_val or 0.0), 2)
+                seq.last_confirmed_outcome = "win"
+                seq.recovery_pending = False
+                await self._repo.update_martingale_sequence(seq.sequence_id, status=seq.status, accumulated_pnl=seq.accumulated_pnl, last_confirmed_outcome="win", recovery_pending=False, updated_at=self._clock.utcnow())
+                self.stakes.step = 0
+                self._sequence = None
+                self._martingale_active = False
+                return
+            elif outcome_res == "loss":
+                seq.accumulated_pnl = round(seq.accumulated_pnl + (profit_val or 0.0), 2)
+                seq.last_confirmed_outcome = "loss"
+                if seq.current_step < 2:
+                    seq.current_step += 1
+                    self.stakes.step = seq.current_step
+                    seq.current_stake = self.settings.ladder_stake(seq.current_step)
+                    seq.status = MartingaleStatus.RECOVERY_PENDING
+                    seq.recovery_pending = True
+                    await self._repo.update_martingale_sequence(seq.sequence_id, status=seq.status, current_step=seq.current_step, current_stake=seq.current_stake, accumulated_pnl=seq.accumulated_pnl, last_confirmed_outcome="loss", recovery_pending=True, updated_at=self._clock.utcnow())
+                else:
+                    seq.status = MartingaleStatus.COMPLETED_LOSS
                     seq.recovery_pending = False
-                    await self._repo.update_martingale_sequence(seq.sequence_id, status=seq.status, accumulated_pnl=seq.accumulated_pnl, last_confirmed_outcome="win", recovery_pending=False, updated_at=self._clock.utcnow())
+                    await self._repo.update_martingale_sequence(seq.sequence_id, status=seq.status, accumulated_pnl=seq.accumulated_pnl, last_confirmed_outcome="loss", recovery_pending=False, updated_at=self._clock.utcnow())
                     self.stakes.step = 0
                     self._sequence = None
                     self._martingale_active = False
                     return
-                elif out.result == "loss":
-                    seq.accumulated_pnl = round(seq.accumulated_pnl + (profit or 0.0), 2)
-                    seq.last_confirmed_outcome = "loss"
-                    if seq.current_step < 2:
-                        seq.current_step += 1
-                        self.stakes.step = seq.current_step
-                        seq.current_stake = self.settings.ladder_stake(seq.current_step)
-                        seq.status = MartingaleStatus.RECOVERY_PENDING
-                        seq.recovery_pending = True
-                        await self._repo.update_martingale_sequence(seq.sequence_id, status=seq.status, current_step=seq.current_step, current_stake=seq.current_stake, accumulated_pnl=seq.accumulated_pnl, last_confirmed_outcome="loss", recovery_pending=True, updated_at=self._clock.utcnow())
-                    else:
-                        seq.status = MartingaleStatus.COMPLETED_LOSS
-                        seq.recovery_pending = False
-                        await self._repo.update_martingale_sequence(seq.sequence_id, status=seq.status, accumulated_pnl=seq.accumulated_pnl, last_confirmed_outcome="loss", recovery_pending=False, updated_at=self._clock.utcnow())
-                        self.stakes.step = 0
-                        self._sequence = None
-                        self._martingale_active = False
-                        return
-                elif out.result == "draw":
-                    seq.accumulated_pnl = round(seq.accumulated_pnl + (profit or 0.0), 2)
-                    seq.last_confirmed_outcome = "draw"
-                    if seq.current_step == 0:
-                        seq.status = MartingaleStatus.COMPLETED_SUCCESS
-                        seq.recovery_pending = False
-                        await self._repo.update_martingale_sequence(seq.sequence_id, status=seq.status, accumulated_pnl=seq.accumulated_pnl, last_confirmed_outcome="draw", recovery_pending=False, updated_at=self._clock.utcnow())
-                        self.stakes.step = 0
-                        self._sequence = None
-                        self._martingale_active = False
-                        return
-                    else:
-                        seq.status = MartingaleStatus.RECOVERY_PENDING
-                        seq.recovery_pending = True
-                        seq.current_stake = self.settings.ladder_stake(seq.current_step)
-                        await self._repo.update_martingale_sequence(seq.sequence_id, status=seq.status, current_step=seq.current_step, current_stake=seq.current_stake, accumulated_pnl=seq.accumulated_pnl, last_confirmed_outcome="draw", recovery_pending=True, updated_at=self._clock.utcnow())
+            elif outcome_res == "draw":
+                seq.accumulated_pnl = round(seq.accumulated_pnl + (profit_val or 0.0), 2)
+                seq.last_confirmed_outcome = "draw"
+                if seq.current_step == 0:
+                    seq.status = MartingaleStatus.COMPLETED_SUCCESS
+                    seq.recovery_pending = False
+                    await self._repo.update_martingale_sequence(seq.sequence_id, status=seq.status, accumulated_pnl=seq.accumulated_pnl, last_confirmed_outcome="draw", recovery_pending=False, updated_at=self._clock.utcnow())
+                    self.stakes.step = 0
+                    self._sequence = None
+                    self._martingale_active = False
+                    return
+                else:
+                    seq.status = MartingaleStatus.RECOVERY_PENDING
+                    seq.recovery_pending = True
+                    seq.current_stake = self.settings.ladder_stake(seq.current_step)
+                    await self._repo.update_martingale_sequence(seq.sequence_id, status=seq.status, current_step=seq.current_step, current_stake=seq.current_stake, accumulated_pnl=seq.accumulated_pnl, last_confirmed_outcome="draw", recovery_pending=True, updated_at=self._clock.utcnow())
+        elif last_trade and (outcome_res is None or outcome_res == "unknown"):
+            # Broker could not establish outcome: preserve SETTLEMENT_UNKNOWN
+            seq.status = MartingaleStatus.SETTLEMENT_UNKNOWN
+            seq.recovery_pending = False
+            await self._repo.update_martingale_sequence(seq.sequence_id, status=seq.status, recovery_pending=False, updated_at=self._clock.utcnow())
+            self._note("settlement_unknown")
+            return
 
         if seq.status in (MartingaleStatus.RECOVERY_PENDING, MartingaleStatus.PAUSED) and seq.recovery_pending and not self._stop.is_set():
             seq.status = MartingaleStatus.RECOVERY_PENDING
@@ -1589,6 +1669,7 @@ class UserWorker:
                 self._sequence = None
                 self._martingale_active = False
                 self.stakes.step = 0
+
             else:
                 # Settlement is unknown or unresolved
                 status = MartingaleStatus.SETTLEMENT_UNKNOWN
@@ -1926,7 +2007,14 @@ class UserWorker:
                 if self.is_rotation_locked or self._stop.is_set():
                     return
                 now = self._clock.utcnow().timestamp()
-                payouts = await broker.payouts()
+                try:
+                    payouts = await broker.payouts()
+                except Exception as exc:
+                    log.warning("Broker payouts query failed during reselection (%s)", exc)
+                    payouts = {}
+                if not payouts:
+                    log.info("No live payouts available for reselection; skipping cycle")
+                    return
                 rows = []
                 assets_fn = getattr(broker, "assets", None)
                 if callable(assets_fn):

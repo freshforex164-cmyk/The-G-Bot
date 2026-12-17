@@ -1575,7 +1575,19 @@ class TelegramPollingService:
                 if status in (401, 403, 409):
                     logger.error("Telegram polling cannot continue (HTTP %s); check the token and stop duplicate pollers.", status)
                     raise
-                logger.warning("Telegram polling failed (%s); retrying.", status or type(exc).__name__)
+                if isinstance(exc, (TimeoutError, asyncio.TimeoutError)) or "timeout" in str(exc).lower():
+                    category = "polling_timeout"
+                elif status == 429:
+                    retry_after_str = f", retry_after={exc.retry_after}s" if getattr(exc, "retry_after", None) else ""
+                    category = f"rate_limit (HTTP 429{retry_after_str})"
+                elif isinstance(exc, (ConnectionError, OSError)) or any(k in str(exc).lower() for k in ("connection", "network", "offline", "disconnect")):
+                    category = f"network_error ({type(exc).__name__})"
+                elif status is not None:
+                    category = f"http_error (HTTP {status})"
+                else:
+                    category = type(exc).__name__
+
+                logger.warning("Telegram polling failed (%s); retrying.", category)
                 retry_after = exc.retry_after if isinstance(exc, TelegramSendError) else None
                 delay = max(backoff, retry_after or 0)
                 try:

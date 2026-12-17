@@ -45,7 +45,7 @@ class RiskManager:
         # No pre-emptive "exposure" block: a valid signal is only stopped once the realised
         # daily loss actually reaches the user's stop-loss (above) or by Stop Balance.
         if st.open_count >= s.max_concurrent:
-            return Verdict(False, "max_concurrent")
+            return Verdict(False, "trade_already_open" if s.max_concurrent == 1 else "max_concurrent")
         if st.last_trade_at is not None and st.now - st.last_trade_at < s.cooldown_seconds:
             return Verdict(False, "cooldown")
         if not st.tick_ages or max(st.tick_ages) > s.max_tick_age_seconds:

@@ -153,10 +153,21 @@ class PocketOptionBroker:
         except Exception as exc:
             raise map_exception(exc) from None
 
-    async def payouts(self, assets: list[str]) -> dict[str, int]:
-        """Live payouts for several assets in one call (inactive/unknown assets are omitted)."""
+    async def payouts(self, assets: list[str] | None = None) -> dict[str, int]:
+        """Live payouts for several assets in one call (inactive/unknown assets are omitted).
+        When assets is None, queries payouts for all available active assets."""
         try:
-            data = await self._need().payouts(list(assets), timeout=5.0)
+            api = self._need()
+            if assets is None:
+                try:
+                    data = await api.payouts(timeout=5.0)
+                except TypeError:
+                    data = await api.payouts()
+            else:
+                try:
+                    data = await api.payouts(list(assets), timeout=5.0)
+                except TypeError:
+                    data = await api.payouts(list(assets))
         except Exception as exc:
             raise map_exception(exc) from None
         return {str(k): int(v) for k, v in (data or {}).items() if v is not None}
