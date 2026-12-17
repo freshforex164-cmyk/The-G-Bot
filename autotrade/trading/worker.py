@@ -49,6 +49,7 @@ BALANCE_CACHE_MAX_AGE_SECONDS = 30.0
 BALANCE_REFRESH_INTERVAL_SECONDS = 15.0
 INACTIVITY_SECONDS = 300
 ROTATION_COOLDOWN_SECONDS = 900   # a rotated-away asset is skipped for 15 minutes
+ROTATION_NOTIFICATION_THROTTLE_SECONDS = 1800  # max 1 rotation alert per 30 minutes under unchanged conditions
 PAYOUT_CHECK_SECONDS = 15
 PAYOUT_FLOOR = 80
 # Skips that are normal while following every GBot signal: counted in /at_status, no Telegram message (otherwise
@@ -224,6 +225,9 @@ class UserWorker:
         self.rotation: dict | None = None
         self._idle_since = self._clock.monotonic()
         self._cooldown: dict[str, float] = {}         # symbol -> monotonic time it may be traded again
+        self._last_rotation_alert_time: float = float("-inf")
+        self._last_rotation_alert_asset: str | None = None
+        self._last_rotation_alert_reason: str | None = None
         self._payout_checked_at = self._clock.monotonic()
         self._low_payout_count: int = 0
         self._low_payout_since: float | None = None
@@ -317,7 +321,34 @@ class UserWorker:
 
     @property
     def sequence_protected(self) -> bool:
-        return self._sequence is not None or self._martingale_active or self.stakes.step > 0
+        return (
+            self._sequence is not None
+            or self._martingale_active
+            or self.stakes.step > 0
+            or self._recovery_pending is not None
+        )
+
+    @property
+    def is_rotation_locked(self) -> bool:
+        """Check whether an open broker trade, active Martingale sequence, pending recovery,
+        unresolved settlement, or sequence asset lock forbids an asset switch."""
+        if self.sequence_protected:
+            return True
+        if bool(self._trackers) or bool(self._open_stakes) or (self._recovery_pending is not None):
+            return True
+        if self._sequence is not None:
+            status = getattr(self._sequence, "status", None)
+            terminal_statuses = (
+                MartingaleStatus.COMPLETED_SUCCESS,
+                MartingaleStatus.COMPLETED_LOSS,
+                "completed_success",
+                "entire_sequence_lost",
+                "expired",
+                "mrvc_invalidated",
+            )
+            if status not in terminal_statuses:
+                return True
+        return False
 
     def assert_configuration_change(self, s: TradingSettings) -> None:
         if self.sequence_protected and s != self.settings:
@@ -602,7 +633,10 @@ class UserWorker:
                 s = self.settings
                 if self._recovery_pending and not self._trackers and self._clock.monotonic() >= self._recovery_retry_at:
                     await self._process_recovery(broker)
-                if not self.sequence_protected and not self._trackers and not self._is_halted() and self.status == WorkerStatus.RUNNING:
+                if self.is_rotation_locked:
+                    self._rotation_pending = None
+                    self._idle_since = self._clock.monotonic()
+                elif not self._is_halted() and self.status == WorkerStatus.RUNNING:
                     if not self._rotation_pending and self._clock.monotonic() - self._idle_since >= INACTIVITY_SECONDS:
                         old = self._selected_asset or s.symbol_otc
                         self._rotation_pending = (old, display_asset_name(old), 'idle')
@@ -744,6 +778,27 @@ class UserWorker:
                     self._notifier.send(self.user_id, text)
         except Exception:
             log.info("trade alert failed for user %s", self.user_id)
+
+    def _alert_rotation(self, text: str, *, asset: str, reason: str) -> bool:
+        """Send a rotation alert subject to 30-minute de-spamming under unchanged market conditions.
+        Returns True if sent, False if throttled."""
+        now = self._clock.monotonic()
+        is_same_condition = (
+            asset == self._last_rotation_alert_asset
+            and reason == self._last_rotation_alert_reason
+        )
+        if is_same_condition and (now - self._last_rotation_alert_time < ROTATION_NOTIFICATION_THROTTLE_SECONDS):
+            log.info(
+                "Suppressed repeated rotation notification for user %s (asset=%s, reason=%s, elapsed=%.1fs < %ss)",
+                self.user_id, asset, reason, now - self._last_rotation_alert_time, ROTATION_NOTIFICATION_THROTTLE_SECONDS
+            )
+            return False
+
+        self._last_rotation_alert_time = now
+        self._last_rotation_alert_asset = asset
+        self._last_rotation_alert_reason = reason
+        self._alert(text)
+        return True
 
     def _alert_skip(self, d: Decision, reason: str, *, payout: int | None = None,
                     routed: tuple[Decision, int] | None = None) -> None:
@@ -1527,7 +1582,7 @@ class UserWorker:
     async def _check_payout_floor(self, broker: BrokerClient, s: TradingSettings) -> None:
         """Rotate away when the active asset's live payout drops below 80%."""
         now = self._clock.monotonic()
-        if now - self._payout_checked_at < PAYOUT_CHECK_SECONDS or self._martingale_active or self.stakes.step > 0 or self._trackers:
+        if now - self._payout_checked_at < PAYOUT_CHECK_SECONDS or self.is_rotation_locked:
             return
         self._payout_checked_at = now
         reader = getattr(broker, 'rotation_market', None)
@@ -1557,7 +1612,7 @@ class UserWorker:
     async def _rotate_asset(self, broker: BrokerClient, old_symbol: str, old_name: str, reason: str = 'loss') -> str | None:
         """Read once, persist once, then announce success."""
         async with self._execution_lock:
-            if self._stop.is_set() or self._trackers or self.sequence_protected:
+            if self._stop.is_set() or self.is_rotation_locked:
                 self._rotation_pending = None
                 return None
             self._rotation_retry_at = self._clock.monotonic() + 10
@@ -1572,9 +1627,15 @@ class UserWorker:
                 rows, payouts = await asyncio.wait_for(reader(), timeout=12)
                 now = self._clock.monotonic()
                 self._cooldown = {k: v for k, v in self._cooldown.items() if v > now}
-                self._cooldown[old_symbol] = now + ROTATION_COOLDOWN_SECONDS
+                active_cooling = set(self._cooldown)
+                if reason == 'idle':
+                    active_cooling.discard(old_symbol)
+                else:
+                    self._cooldown[old_symbol] = now + (ROTATION_COOLDOWN_SECONDS if reason == 'loss' else 120)
+                    active_cooling.add(old_symbol)
+
                 picked = await scan_and_select_best_asset(
-                    broker, rows, payouts, old_symbol, original.min_payout, set(self._cooldown),
+                    broker, rows, payouts, old_symbol, original.min_payout, active_cooling,
                     buffer=self._market_buffer, allow_payout_fallback=True,
                     allow_current=(reason == 'idle'))
                 if picked is not None and picked[0] == old_symbol:
@@ -1588,11 +1649,12 @@ class UserWorker:
                     self._rotation_pending = None
                     self._idle_since = self._clock.monotonic()
                     return None
-                if self.settings != original or self._stop.is_set():
+                if self.settings != original or self._stop.is_set() or self.is_rotation_locked:
                     self._rotation_pending = None
                     self._idle_since = self._clock.monotonic()
                     return None
                 symbol, payout, _score = picked
+                self._cooldown[old_symbol] = now + ROTATION_COOLDOWN_SECONDS
 
                 # Verify candidate feed and payout availability before locking onto it
                 try:
@@ -1613,7 +1675,7 @@ class UserWorker:
 
                 updated = replace(original, symbol_otc=symbol, route_assets=())
                 await self._repo.save_settings(self.user_id, updated)
-                if self.settings != original or self._stop.is_set():
+                if self.settings != original or self._stop.is_set() or self.is_rotation_locked:
                     self._rotation_pending = None
                     self._idle_since = self._clock.monotonic()
                     return None
@@ -1639,7 +1701,7 @@ class UserWorker:
                     text = text.replace('Loss limit reached', {'win': 'Martingale cycle completed',
                                                                'payout': 'Payout dropped below 80%'}.get(
                                             reason, '5-minute inactivity limit reached'))
-                self._alert(text)
+                self._alert_rotation(text, asset=symbol, reason=reason)
                 if self._wake is not None:
                     self._wake.set()
                 return symbol
@@ -1807,7 +1869,7 @@ class UserWorker:
             self._recovery_retry_at = self._clock.monotonic() + 5.0
 
     def _schedule_reassessment(self, broker: BrokerClient, asset_id: str) -> None:
-        if self.sequence_protected or self._rotation_pending:
+        if self.is_rotation_locked or self._rotation_pending:
             return
         if self._intelligence_task and not self._intelligence_task.done():
             return
@@ -1822,7 +1884,7 @@ class UserWorker:
                 reader = getattr(broker, "candle_history", None)
                 if not callable(reader):
                     return
-                if self.sequence_protected or self._stop.is_set():
+                if self.is_rotation_locked or self._stop.is_set():
                     return
                 now = self._clock.utcnow().timestamp()
                 payouts = await broker.payouts()
@@ -1856,7 +1918,7 @@ class UserWorker:
                     if now - self._last_reselection_switch < SWITCH_COOLDOWN_SECONDS:
                         return
                     async with self._execution_lock:
-                        if self.sequence_protected or self._trackers or self._stop.is_set():
+                        if self.is_rotation_locked or self._stop.is_set():
                             return
                         old_symbol = self.settings.symbol_otc
                         new_symbol = eval_res.chosen
@@ -1868,7 +1930,11 @@ class UserWorker:
                         if eval_res.chosen in eval_res.histories:
                             self._warm_history[new_symbol] = eval_res.histories[new_symbol]
                         self._selected_asset = new_symbol
-                        self._alert(f"🔄 Asset Rotated: Switched active asset to {new_symbol} (Payout: {eval_res.payout}%, Score leader).")
+                        self._alert_rotation(
+                            f"🔄 Asset Rotated: Switched active asset to {new_symbol} (Payout: {eval_res.payout}%, Score leader).",
+                            asset=new_symbol,
+                            reason="reselection",
+                        )
                         if self._wake:
                             self._wake.set()
             except asyncio.CancelledError:

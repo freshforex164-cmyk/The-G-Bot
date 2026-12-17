@@ -63,11 +63,11 @@ async def scan_and_select_best_asset(
     payout >= 80%, not cooling, not the old asset, scored on recent closed 1-minute candles.
     Returns (symbol, payout, score_or_None) or None."""
     fallback = select_open_asset(rows, payouts, old, minimum, cooling, catalog_symbols)
-    if fallback is None:
+    if fallback is None and not allow_current:
         return None
     history = getattr(broker, "candle_history", None)
     if not callable(history) and buffer is None:
-        return (fallback[0], fallback[1], None) if allow_payout_fallback else None
+        return (fallback[0], fallback[1], None) if (fallback and allow_payout_fallback) else None
 
     try:
         floor = max(80, minimum)
@@ -75,7 +75,9 @@ async def scan_and_select_best_asset(
         for row in rows:
             sym = row.get("symbol")
             raw = payouts.get(sym)
-            if (not isinstance(sym, str) or (not allow_current and sym == old) or sym in cooling
+            if (not isinstance(sym, str)
+                    or (not allow_current and sym == old)
+                    or (sym in cooling and (not allow_current or sym != old))
                     or not row.get("is_active", row.get("is_open", False))
                     or isinstance(raw, bool) or not isinstance(raw, (int, float)) or not floor <= raw <= 100):
                 continue
@@ -114,6 +116,18 @@ async def scan_and_select_best_asset(
                 return None
 
         scores = [s for s in await asyncio.gather(*(one(s, p) for s, p in pool[:max_scan])) if s]
+        if not scores:
+            return (fallback[0], fallback[1], None) if (fallback and allow_payout_fallback) else None
+
+        if allow_current:
+            from .reselection import SCORE_HYSTERESIS
+            current_score = next((s for s in scores if s.asset_id == old and s.payout >= floor and s.total >= 45), None)
+            if current_score:
+                pick = best_asset(scores)
+                if pick is None or pick.asset_id == old or (pick.total - current_score.total < SCORE_HYSTERESIS):
+                    return (old, current_score.payout, current_score.total)
+                return (pick.asset_id, pick.payout, pick.total)
+
         pick = best_asset(scores)
         if pick is not None:
             return pick.asset_id, pick.payout, pick.total
@@ -122,4 +136,4 @@ async def scan_and_select_best_asset(
     except Exception as exc:
         log.warning("rotation scan failed (%s)", type(exc).__name__)
 
-    return (fallback[0], fallback[1], None) if allow_payout_fallback else None
+    return (fallback[0], fallback[1], None) if (fallback and allow_payout_fallback) else None
