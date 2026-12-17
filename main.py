@@ -608,6 +608,16 @@ async def run_serve() -> None:
 
     bot = TelegramBotClient(token)
     try:
+        me = await bot.get_me()
+        bot_uname = me.get("username") if isinstance(me, dict) else None
+        if bot_uname:
+            clean_uname = str(bot_uname).lstrip("@")
+            bot.bot_username = clean_uname
+            os.environ["TELEGRAM_BOT_USERNAME"] = clean_uname
+            logger.info("Authoritative Telegram bot username resolved via getMe: @%s", clean_uname)
+    except Exception as exc:
+        logger.warning("Telegram getMe resolution skipped (%s); using configured username.", exc)
+    try:
         # None unless AUTOTRADE_JWT_SECRET is set; API defaults to the local engine.
         autotrade = AutotradeClient.from_env()
     except ValueError as exc:
@@ -664,7 +674,7 @@ async def run_serve() -> None:
         bot,
         subscribers,
         admin_id=admin_id,
-        referral_link=os.environ.get("REFERRAL_LINK"),
+        referral_link=os.environ.get("REFERRAL_LINK") or os.environ.get("POCKET_OPTION_REGISTRATION_URL") or os.environ.get("POCKET_OPTION_AFFILIATE_URL"),
         scanner=scanner,
         fanout=fanout,
         admin_chat_id=admin_chat_id,

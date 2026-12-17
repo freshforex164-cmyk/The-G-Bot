@@ -89,6 +89,7 @@ class TelegramBotClient:
         self._opener = opener or urllib.request.urlopen
         self.request_timeout = request_timeout
         self.poll_http_timeout = poll_http_timeout
+        self._bot_username: str | None = None
 
     def _call_sync(
         self, method: str, payload: Mapping[str, Any], timeout: float
@@ -150,6 +151,21 @@ class TelegramBotClient:
             payload,
             self.request_timeout if timeout is None else timeout,
         )
+
+    async def get_me(self) -> dict[str, Any]:
+        """Call getMe and cache the actual bot username."""
+        result = await self.call("getMe", {})
+        if isinstance(result, dict) and result.get("username"):
+            self._bot_username = str(result["username"]).lstrip("@")
+        return result if isinstance(result, dict) else {}
+
+    @property
+    def bot_username(self) -> str | None:
+        return self._bot_username
+
+    @bot_username.setter
+    def bot_username(self, val: str | None) -> None:
+        self._bot_username = val.lstrip("@") if val else None
 
     async def delete_webhook(self) -> None:
         """Switch this bot to local polling without discarding queued updates."""

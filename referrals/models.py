@@ -9,6 +9,7 @@ from typing import Any
 class ReferralStatus:
     PENDING = "pending"
     QUALIFIED = "qualified"
+    CONNECTED = "connected"
     REWARDED = "rewarded"
     REJECTED = "rejected"
 

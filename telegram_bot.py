@@ -10,6 +10,7 @@ import time
 from pathlib import Path
 import urllib.error
 import urllib.request
+import urllib.parse
 import uuid
 from collections.abc import Mapping
 from typing import Any
@@ -329,6 +330,13 @@ class TelegramCommandHandler(core.TelegramCommandHandler):
                     is_returning = True
                     kind_label = bal_data.get("account", "Demo").title()
                     conn_status = f"Connected ({kind_label} ✅ · ${val:,.2f})"
+                    if getattr(self, "referral_service", None):
+                        try:
+                            await self.referral_service.qualify_and_reward_connection(
+                                f"tg:{chat_id}", account_kind=bal_data.get("account", "demo"), balance=val
+                            )
+                        except Exception as exc:
+                            logger.debug("Referral connection check skipped: %s", exc)
                 else:
                     sessions = await self.autotrade.client.auth_status(int(chat_id))
                     connected_txt = self.autotrade.connected_text(sessions)
@@ -421,7 +429,38 @@ class TelegramCommandHandler(core.TelegramCommandHandler):
         self._photo_menus.discard(chat_id)
         await self._send_menu(chat_id, text, reply_markup)
 
-    async def _restart_menu(self, chat_id, sender_id=None):
+    async def _send_referral_onboarding(self, chat_id: int, sender_id: int | None = None) -> None:
+        old = self.menu_message_ids.pop(chat_id, None)
+        self._photo_menus.discard(chat_id)
+        if old is not None:
+            try:
+                await self.client.delete_message(chat_id, old)
+            except (TelegramSendError, AttributeError):
+                pass
+        self._menu_context[chat_id] = "onboarding"
+        if hasattr(self.subscribers, "ensure_registered"):
+            await asyncio.to_thread(self.subscribers.ensure_registered, chat_id)
+
+        text = (
+            "🎁 <b>Welcome to G-Bot!</b> 🤖\n\n"
+            "You have joined G-Bot through a referral invitation!\n\n"
+            "✨ <b>100 Token Welcome Reward:</b>\n"
+            "Both you and your referrer will each receive <b>100 Auto-Trade tokens</b> "
+            "once your Pocket Option account is successfully connected and verified.\n\n"
+            "👉 <b>How to get started:</b>\n"
+            "1. <b>Don't have an account?</b> Tap <b>📝 Register on Pocket Option</b> below to create one.\n"
+            "2. <b>Already have an account?</b> Tap <b>🔗 I Already Have an Account</b> to connect via browser pairing or SSID.\n\n"
+            "<i>Registration through the link is encouraged but optional — connecting any valid Pocket Option account qualifies for the 100-token reward!</i>"
+        )
+        buttons = []
+        if self.referral_link:
+            buttons.append([("📝 Register on Pocket Option", f"url:{self.referral_link}")])
+        buttons.append([("🔗 I Already Have an Account", "at:pair")])
+        buttons.append([("🏠 Main Menu", "menu:main")])
+        kb = keyboard(*buttons)
+        await self._send_menu(chat_id, text, kb)
+
+    async def _restart_menu(self, chat_id, sender_id=None, notice=""):
         old = self.menu_message_ids.pop(chat_id, None)
         self._photo_menus.discard(chat_id)
         if old is not None:
@@ -430,7 +469,7 @@ class TelegramCommandHandler(core.TelegramCommandHandler):
             except (TelegramSendError, AttributeError):
                 pass
         self._menu_context[chat_id] = "main"
-        welcome_text = await self._welcome_text_for_chat(chat_id)
+        welcome_text = (notice or "") + await self._welcome_text_for_chat(chat_id)
         if hasattr(self.subscribers, "ensure_registered"):
             await asyncio.to_thread(self.subscribers.ensure_registered, chat_id)
         kb = self._main_keyboard(chat_id, sender_id or chat_id)
@@ -506,13 +545,23 @@ class TelegramCommandHandler(core.TelegramCommandHandler):
             text = str(incoming.get("text", "")).strip()
             if text.startswith("/start"):
                 parts = text.split(maxsplit=1)
-                if len(parts) > 1 and parts[1].startswith("ref"):
-                    ref_payload = parts[1]
+                if len(parts) > 1 and parts[1].strip().startswith("ref"):
+                    ref_payload = parts[1].strip()
                     sender = incoming.get("from", {})
                     sender_id = sender.get("id") or chat_id
+                    uid_int = int(sender_id)
+                    is_existing = hasattr(self.subscribers, "subscribers") and uid_int in self.subscribers.subscribers
                     if sender_id and getattr(self, "referral_service", None):
                         try:
-                            await self.referral_service.register_referral(f"tg:{sender_id}", ref_payload)
+                            ok, reason = await self.referral_service.register_referral(
+                                f"tg:{sender_id}", ref_payload, is_existing_user=is_existing
+                            )
+                            if ok:
+                                await self._send_referral_onboarding(chat_id, sender_id)
+                                return
+                            else:
+                                await self._restart_menu(chat_id, sender_id, notice=f"ℹ️ <i>{reason}</i>\n\n")
+                                return
                         except Exception as exc:
                             logger.warning("Referral registration error: %s", exc)
         callback = update.get("callback_query")
@@ -1209,24 +1258,52 @@ class TelegramCommandHandler(core.TelegramCommandHandler):
             uid = sender_id or chat_id
             uid_str = f"tg:{uid}"
             stats = await self.referral_service.get_referral_stats(uid_str)
+            share_text = urllib.parse.quote("Join G-Bot for algorithmic Pocket Option trading and get 100 free tokens!")
+            share_url = f"https://t.me/share/url?url={urllib.parse.quote(stats['link'])}&text={share_text}"
+
+            history_lines = ""
+            recent = stats.get("recent") or []
+            if recent:
+                items = []
+                for item in recent[:5]:
+                    st = item.get("status", "pending")
+                    st_label = (
+                        "🎁 Rewarded (+100 tokens)"
+                        if st == "rewarded"
+                        else ("🟢 Connected" if st in ("qualified", "connected") else "⏳ Pending")
+                    )
+                    dt_val = item.get("created_at")
+                    dt_str = dt_val.strftime("%Y-%m-%d") if hasattr(dt_val, "strftime") else ""
+                    ref_id = str(item.get("referred_user_id", ""))
+                    anon = ref_id[:6] + "***" if len(ref_id) > 6 else ref_id
+                    items.append(f"• <code>{anon}</code> · {dt_str} · {st_label}")
+                history_lines = "\n\n📜 <b>Recent Activity:</b>\n" + "\n".join(items)
+
+            policy_text = (
+                "Referral rewards of 100 tokens per verified connection are active (promoted from upcoming release)."
+                if stats.get("reward_policy_active")
+                else "Referral attribution is active. Automated token reward distribution will be activated in an upcoming release once commercial policy is finalized by the administrator."
+            )
+
             text = (
                 "🔗 <b>G-Bot Referral Programme</b>\n\n"
                 "Invite fellow traders using your personal referral link:\n"
                 f"<code>{stats['link']}</code>\n\n"
+                "🎁 <b>Reward Policy:</b>\n"
+                "You and your referred friend each receive <b>100 Auto-Trade tokens</b> when they connect and verify their Pocket Option account.\n\n"
                 "📊 <b>Your Referral Statistics:</b>\n"
                 f"• Total Referrals: <b>{stats['total']}</b>\n"
                 f"• Pending Signups: <b>{stats['pending']}</b>\n"
                 f"• Qualified Purchases: <b>{stats['qualified']}</b>\n"
+                f"• Connected & Verified: <b>{stats.get('connected', stats['qualified'])}</b>\n"
                 f"• Rewarded Referrals: <b>{stats['rewarded']}</b>\n"
-                f"• Earned Tokens: <b>{stats['earned_tokens']:,} tokens</b>\n\n"
-                "💡 <i>" + (
-                    "Referral rewards are active." if stats.get("reward_policy_active")
-                    else "Referral attribution is active. Automated token reward distribution will be activated in an upcoming release once commercial policy is finalized by the administrator."
-                ) + "</i>"
+                f"• Earned Tokens: <b>{stats['earned_tokens']:,} tokens</b>"
+                f"{history_lines}\n\n"
+                f"💡 <i>{policy_text}</i>"
             )
             markup = keyboard(
-                [("🔄 Refresh", "menu:referrals"), ("🔙 Back to Wallet", "menu:wallet")],
-                [("🏠 Main Menu", "menu:main")]
+                [("📤 Share Referral Link", f"url:{share_url}"), ("🔄 Refresh", "menu:referrals")],
+                [("🔙 Back to Wallet", "menu:wallet"), ("🏠 Main Menu", "menu:main")]
             )
             await self._render_menu(chat_id, text, markup)
         elif target in ("settings_help", "menu:settings_help"):

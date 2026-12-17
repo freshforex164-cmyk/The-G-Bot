@@ -658,6 +658,9 @@ def create_app(rt: Runtime, auth: Callable[..., Principal] | None = None, *,
                     "message": f"That session is for a {detected.title()} account, but {body.kind.title()} was selected. Switch to {detected.title()} and try again.",
                 },
             )
+        from ..auth.ssid import parse_ssid
+        body_dict = parse_ssid(raw) if raw else None
+        broker_uid = str(body_dict.get("uid")) if body_dict and body_dict.get("uid") not in (None, 0, "0") else None
         await rt.vault.store(user_id, target_kind, raw, {"method": "pair", "derived": False})
         raw = ""
         await rt.repo.save_settings(user_id, await rt.repo.get_settings(user_id))
@@ -678,6 +681,13 @@ def create_app(rt: Runtime, auth: Callable[..., Principal] | None = None, *,
         if connected:
             await rt.vault.mark_valid(user_id, target_kind)
             await rt.repo.audit(user_id, "session_verified", {"kind": target_kind, "balance": balance})
+            if getattr(rt, "referrals", None) is not None:
+                try:
+                    await rt.referrals.qualify_and_reward_connection(
+                        user_id, target_kind, balance=balance, broker_uid=broker_uid
+                    )
+                except Exception as ref_exc:
+                    log.error("Referral connection qualification error: %s", ref_exc)
         else:
             await rt.vault.mark_expired(user_id, target_kind, error_msg or "unverified")
             await rt.repo.audit(user_id, "session_verification_failed", {"kind": target_kind, "error": error_msg})
@@ -701,6 +711,9 @@ def create_app(rt: Runtime, auth: Callable[..., Principal] | None = None, *,
         if detected != body.kind:
             raise HTTPException(422, {"error": "kind_mismatch",
                                       "message": f"That session is for a {detected.title()} account, but {body.kind.title()} was selected. Switch to {detected.title()} and try again."})
+        from ..auth.ssid import parse_ssid
+        body_dict = parse_ssid(raw) if raw else None
+        broker_uid = str(body_dict.get("uid")) if body_dict and body_dict.get("uid") not in (None, 0, "0") else None
         await rt.vault.store(p.user_id, body.kind, raw, {"method": "manual", "derived": False})
         raw = ""
         await rt.repo.save_settings(p.user_id, await rt.repo.get_settings(p.user_id))
@@ -713,6 +726,13 @@ def create_app(rt: Runtime, auth: Callable[..., Principal] | None = None, *,
         except Exception as exc:
             log.warning("manual session connection check failed: %s", type(exc).__name__)
             connected = False
+        if connected and getattr(rt, "referrals", None) is not None:
+            try:
+                await rt.referrals.qualify_and_reward_connection(
+                    p.user_id, body.kind, balance=info.get("balance"), broker_uid=broker_uid
+                )
+            except Exception as ref_exc:
+                log.error("Referral manual connection qualification error: %s", ref_exc)
         return {"stored": body.kind, "connected": connected}
 
     @app.delete("/auth/sessions", status_code=204)

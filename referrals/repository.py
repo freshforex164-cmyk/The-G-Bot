@@ -35,6 +35,9 @@ class ReferralRepository(ABC):
     @abstractmethod
     async def count_attributions_by_referrer(self, referrer_user_id: str) -> dict[str, int]: ...
 
+    @abstractmethod
+    async def is_broker_uid_rewarded(self, broker_uid: str, *, exclude_user_id: str | None = None) -> bool: ...
+
 
 class InMemoryReferralRepository(ReferralRepository):
     def __init__(self) -> None:
@@ -85,21 +88,61 @@ class InMemoryReferralRepository(ReferralRepository):
     async def count_attributions_by_referrer(self, referrer_user_id: str) -> dict[str, int]:
         async with self._lock:
             matching = [a for a in self._attributions.values() if a.referrer_user_id == referrer_user_id]
-            res = {"total": len(matching), "pending": 0, "qualified": 0, "rewarded": 0, "earned_tokens": 0}
+            res = {"total": len(matching), "pending": 0, "qualified": 0, "connected": 0, "rewarded": 0, "earned_tokens": 0}
             for a in matching:
                 if a.status == ReferralStatus.PENDING:
                     res["pending"] += 1
-                elif a.status == ReferralStatus.QUALIFIED:
+                elif a.status in (ReferralStatus.QUALIFIED, ReferralStatus.CONNECTED):
                     res["qualified"] += 1
+                    res["connected"] += 1
                 elif a.status == ReferralStatus.REWARDED:
                     res["rewarded"] += 1
                     res["earned_tokens"] += a.reward_amount
             return res
 
+    async def is_broker_uid_rewarded(self, broker_uid: str, *, exclude_user_id: str | None = None) -> bool:
+        clean = str(broker_uid).strip()
+        if not clean:
+            return False
+        async with self._lock:
+            for a in self._attributions.values():
+                if a.status == ReferralStatus.REWARDED and a.referred_user_id != exclude_user_id:
+                    meta_uid = str((a.meta or {}).get("broker_uid", "")).strip()
+                    if meta_uid and meta_uid == clean:
+                        return True
+            return False
+
 
 class PostgresReferralRepository(ReferralRepository):
     def __init__(self, pool: Any) -> None:
         self.pool = pool
+
+    async def ensure_schema(self) -> None:
+        async with self.pool.connection() as conn:
+            await conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS referral_codes (
+                  user_id                TEXT        PRIMARY KEY,
+                  code                   TEXT        NOT NULL UNIQUE,
+                  created_at             TIMESTAMPTZ NOT NULL DEFAULT NOW()
+                );
+                CREATE TABLE IF NOT EXISTS referral_attributions (
+                  id                          BIGSERIAL   PRIMARY KEY,
+                  referrer_user_id            TEXT        NOT NULL,
+                  referred_user_id            TEXT        NOT NULL UNIQUE,
+                  referral_code               TEXT        NOT NULL,
+                  status                      TEXT        NOT NULL DEFAULT 'pending'
+                                              CHECK (status IN ('pending', 'qualified', 'connected', 'rewarded', 'rejected')),
+                  qualifying_transaction_ref  TEXT,
+                  reward_amount               INTEGER     NOT NULL DEFAULT 0,
+                  created_at                  TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                  qualified_at                TIMESTAMPTZ,
+                  rewarded_at                 TIMESTAMPTZ,
+                  meta                        JSONB       NOT NULL DEFAULT '{}'::JSONB
+                );
+                CREATE INDEX IF NOT EXISTS referral_attributions_referrer ON referral_attributions (referrer_user_id);
+                """
+            )
 
     async def get_code_by_user_id(self, user_id: str) -> ReferralCode | None:
         async with self.pool.connection() as conn:
@@ -252,7 +295,7 @@ class PostgresReferralRepository(ReferralRepository):
                 SELECT
                     count(*) as total,
                     count(*) FILTER (WHERE status = 'pending') as pending,
-                    count(*) FILTER (WHERE status = 'qualified') as qualified,
+                    count(*) FILTER (WHERE status IN ('qualified', 'connected')) as qualified,
                     count(*) FILTER (WHERE status = 'rewarded') as rewarded,
                     coalesce(sum(reward_amount) FILTER (WHERE status = 'rewarded'), 0) as earned_tokens
                 FROM referral_attributions
@@ -262,11 +305,29 @@ class PostgresReferralRepository(ReferralRepository):
             )
             r = await row.fetchone()
             if not r:
-                return {"total": 0, "pending": 0, "qualified": 0, "rewarded": 0, "earned_tokens": 0}
+                return {"total": 0, "pending": 0, "qualified": 0, "connected": 0, "rewarded": 0, "earned_tokens": 0}
             return {
                 "total": int(r[0] or 0),
                 "pending": int(r[1] or 0),
                 "qualified": int(r[2] or 0),
+                "connected": int(r[2] or 0),
                 "rewarded": int(r[3] or 0),
                 "earned_tokens": int(r[4] or 0),
             }
+
+    async def is_broker_uid_rewarded(self, broker_uid: str, *, exclude_user_id: str | None = None) -> bool:
+        clean = str(broker_uid).strip()
+        if not clean:
+            return False
+        async with self.pool.connection() as conn:
+            row = await conn.execute(
+                """
+                SELECT count(*) FROM referral_attributions
+                WHERE status = 'rewarded'
+                  AND meta->>'broker_uid' = %s
+                  AND referred_user_id != coalesce(%s, '')
+                """,
+                (clean, exclude_user_id),
+            )
+            r = await row.fetchone()
+            return bool(r and r[0] > 0)

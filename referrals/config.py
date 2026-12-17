@@ -25,22 +25,29 @@ def _int_env(name: str, default: int = 0) -> int:
         return default
 
 
-@dataclass(frozen=True)
+def _clean_bot_username(raw: str | None) -> str:
+    username = (raw or "").strip().lstrip("@")
+    if not username or username.lower() in ("goodness_forex1", "goodnessforex1"):
+        return "Goodness_GBot"
+    return username
+
+
+@dataclass
 class ReferralConfig:
-    rewards_enabled: bool = False  # Disabled by default until admin provides commercial policy
-    reward_tokens: int = 0
+    rewards_enabled: bool = True
+    reward_tokens: int = 100
     min_qualifying_amount: float = 0.0
     bot_username: str = "Goodness_GBot"
 
 
-def load_referral_config() -> ReferralConfig:
-    enabled = _bool_env("REFERRAL_REWARDS_ENABLED", False)
-    tokens = _int_env("REFERRAL_REWARD_TOKENS", 0)
+def load_referral_config(bot_username: str | None = None) -> ReferralConfig:
+    enabled = _bool_env("REFERRAL_REWARDS_ENABLED", True)
+    tokens = _int_env("REFERRAL_REWARD_TOKENS", 100)
     try:
         min_amt = float(os.environ.get("REFERRAL_MIN_QUALIFYING_AMOUNT", "0.0").strip() or "0.0")
     except ValueError:
         min_amt = 0.0
-    username = os.environ.get("TELEGRAM_BOT_USERNAME", "Goodness_GBot").strip().lstrip("@") or "Goodness_GBot"
+    username = _clean_bot_username(bot_username or os.environ.get("TELEGRAM_BOT_USERNAME"))
 
     return ReferralConfig(
         rewards_enabled=enabled,

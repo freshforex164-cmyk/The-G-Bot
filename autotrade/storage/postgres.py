@@ -130,12 +130,37 @@ create index if not exists token_ledger_seq on token_ledger (sequence_id) where 
 alter table token_balances     enable row level security;
 alter table token_reservations enable row level security;
 alter table token_ledger       enable row level security;
+
+-- G BOT Referral tables
+create table if not exists referral_codes (
+  user_id                text        primary key,
+  code                   text        not null unique,
+  created_at             timestamptz not null default now()
+);
+
+create table if not exists referral_attributions (
+  id                          bigserial   primary key,
+  referrer_user_id            text        not null,
+  referred_user_id            text        not null unique,
+  referral_code               text        not null,
+  status                      text        not null default 'pending'
+                              check (status in ('pending', 'qualified', 'connected', 'rewarded', 'rejected')),
+  qualifying_transaction_ref  text,
+  reward_amount               integer     not null default 0,
+  created_at                  timestamptz not null default now(),
+  qualified_at                timestamptz,
+  rewarded_at                 timestamptz,
+  meta                        jsonb       not null default '{}'::jsonb
+);
+create index if not exists referral_attributions_referrer on referral_attributions (referrer_user_id);
+alter table referral_codes        enable row level security;
+alter table referral_attributions enable row level security;
 do $$
 declare r text;
 begin
   foreach r in array array['anon','authenticated'] loop
     if exists (select 1 from pg_roles where rolname = r) then
-      execute format('revoke all on token_balances, token_reservations, token_ledger from %I', r);
+      execute format('revoke all on token_balances, token_reservations, token_ledger, referral_codes, referral_attributions from %I', r);
     end if;
   end loop;
 end $$;
