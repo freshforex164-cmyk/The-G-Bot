@@ -71,3 +71,18 @@ Strategy/filter changes are outside this UI-only request.
 - [ ] Phases 5–7: central persistent ledger audit; verified Stars and activation-based referrals, configurable terms.
 - [ ] Phases 8–9: full offline suites and safe integration coverage.
 - [ ] Live Telegram/browser/broker/PostgreSQL verification requires external integration access; never live funds.
+
+## PostgreSQL syntax repair (Reference: SyntaxError multiple assignments to column "updated_at")
+- [x] Fix duplicate "updated_at" column assignment in autotrade/storage/postgres.py update_martingale_sequence.
+- [x] Preserve automatic updated_at=now() when updated_at is omitted while supporting explicit caller-provided timestamps.
+- [x] Deduplicate column generation in update_trade and update_shadow_trade.
+- [x] Align autotrade/storage/repo.py InMemoryRepository update_martingale_sequence with timestamp behavior.
+- [x] Added regression tests in autotrade/tests/test_martingale_postgres_update.py covering all caller parameter combinations.
+- [x] Full test suites verified: 602 passed in tests/, 66 passed in autotrade/tests/ with zero failures.
+
+## Stage 3 — Shared Trade Suitability Engine (TSE) and Martingale Suitability Assessment (MSA)
+- [ ] Audit existing price action, setup classification, regime, TSE, MSA, and MRVC modules.
+- [ ] Refine Trade Suitability Engine (TSE) across six structural dimensions with tri-state decisions.
+- [ ] Refine Martingale Suitability Assessment (MSA) for recovery decisions across five structural dimensions.
+- [ ] Multi-pathway coordination across Signal Mode, Fixed Stake Auto-Trade, and Martingale Auto-Trade.
+- [ ] Comprehensive unit and integration test coverage.

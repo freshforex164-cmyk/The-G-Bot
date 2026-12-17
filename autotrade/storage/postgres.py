@@ -426,12 +426,12 @@ class PostgresRepository:
              t.broker_trade_id, t.payout, t.reason, json.dumps(t.meta), t.opened_at))
 
     async def update_trade(self, user_id, client_ref, **changes: Any) -> None:
-        cols = [c for c in changes if c in _TRADE_COLUMNS]
-        if not cols:
+        valid_changes = {c: v for c, v in changes.items() if c in _TRADE_COLUMNS}
+        if not valid_changes:
             return
-        sets = ", ".join(f"{c}=%s" for c in cols)
+        sets = ", ".join(f"{c}=%s" for c in valid_changes)
         await self._exec(f"update autotrade_trades set {sets} where user_id=%s and client_ref=%s",
-                         tuple(changes[c] for c in cols) + (user_id, client_ref))
+                         tuple(valid_changes.values()) + (user_id, client_ref))
 
     async def open_trades(self, user_id):
         return [_trade(r) for r in await self._all(
@@ -488,17 +488,16 @@ class PostgresRepository:
              r.hypothetical_outcome, r.status, r.data_quality, r.reason, json.dumps(r.meta), r.settled_at))
 
     async def update_shadow_trade(self, record_id: str, **changes: Any) -> None:
-        cols = [c for c in changes if c in _SHADOW_COLUMNS]
-        if not cols:
+        valid_changes = {c: v for c, v in changes.items() if c in _SHADOW_COLUMNS}
+        if not valid_changes:
             return
         vals = []
-        for c in cols:
-            v = changes[c]
+        for c, v in valid_changes.items():
             if c == "meta":
                 vals.append(json.dumps(v))
             else:
                 vals.append(v)
-        sets = ", ".join(f"{c}=%s" for c in cols)
+        sets = ", ".join(f"{c}=%s" for c in valid_changes)
         await self._exec(f"update autotrade_shadow_trades set {sets} where id=%s", tuple(vals) + (record_id,))
 
     @traced("DATABASE")
@@ -625,18 +624,30 @@ class PostgresRepository:
         return _martingale_seq(rows[0]) if rows else None
 
     async def update_martingale_sequence(self, sequence_id: str, **changes: Any) -> None:
-        cols = [c for c in changes if c in _MARTINGALE_COLUMNS]
-        if not cols:
+        valid_changes = {c: v for c, v in changes.items() if c in _MARTINGALE_COLUMNS}
+        if not valid_changes:
             return
-        vals = []
-        for c in cols:
-            v = changes[c]
+
+        explicit_updated_at = valid_changes.pop("updated_at", None)
+
+        set_clauses: list[str] = []
+        vals: list[Any] = []
+
+        for c, v in valid_changes.items():
+            set_clauses.append(f"{c}=%s")
             if c in ("recovery_client_refs", "recovery_broker_trade_ids", "meta") and isinstance(v, (list, dict)):
                 vals.append(json.dumps(v))
             else:
                 vals.append(v)
-        sets = ", ".join(f"{c}=%s" for c in cols)
+
+        if explicit_updated_at is not None:
+            set_clauses.append("updated_at=%s")
+            vals.append(explicit_updated_at)
+        else:
+            set_clauses.append("updated_at=now()")
+
+        sets = ", ".join(set_clauses)
         await self._exec(
-            f"update autotrade_martingale_sequences set {sets}, updated_at=now() where sequence_id=%s",
+            f"update autotrade_martingale_sequences set {sets} where sequence_id=%s",
             tuple(vals) + (sequence_id,)
         )

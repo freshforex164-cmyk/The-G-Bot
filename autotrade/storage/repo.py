@@ -4,7 +4,7 @@ from __future__ import annotations
 import copy
 import uuid
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from typing import Any, Protocol
 
 from ..trading.models import MartingaleSequenceRecord, MartingaleStatus, TradeRecord, TradingSettings
@@ -266,3 +266,5 @@ class InMemoryRepository:
         if seq:
             for k, v in changes.items():
                 setattr(seq, k, copy.deepcopy(v) if isinstance(v, (list, dict)) else v)
+            if "updated_at" not in changes or changes["updated_at"] is None:
+                seq.updated_at = datetime.now(timezone.utc)
