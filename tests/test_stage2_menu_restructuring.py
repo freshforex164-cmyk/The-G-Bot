@@ -156,11 +156,12 @@ class Stage2MenuRestructuringTests(unittest.IsolatedAsyncioTestCase):
         cbs = [b["callback_data"] for row in markup.get("inline_keyboard", []) for b in row]
 
         required = [
-            "at:login", "at:pair", "at:session", "at:pair_status",
+            "at:pair", "at:pair_status",
             "at:set_kind:demo", "at:set_kind:live", "at:balance", "menu:main"
         ]
         for cb in required:
             self.assertIn(cb, cbs)
+        self.assertNotIn("at:session", cbs)
 
     async def test_trading_submenu_and_status(self):
         """menu:trading renders trading controls and links to active status."""
@@ -177,8 +178,9 @@ class Stage2MenuRestructuringTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertIn("menu:signals", cbs)
         self.assertIn("menu:autotrade", cbs)
+        self.assertIn("menu:trading:stats", cbs)
         self.assertIn("menu:trading:status", cbs)
-        self.assertIn("at:stats", cbs)
+        self.assertIn("menu:signals:prefs", cbs)
         self.assertIn("signals:stop", cbs)
         self.assertIn("menu:main", cbs)
 
@@ -206,7 +208,6 @@ class Stage2MenuRestructuringTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("menu:autoselect", cbs)
         self.assertIn("menu:assets", cbs)
         self.assertIn("menu:assets:current", cbs)
-        self.assertIn("menu:signals", cbs)
         self.assertIn("menu:main", cbs)
 
     async def test_wallet_and_honest_referrals(self):
@@ -252,8 +253,8 @@ class Stage2MenuRestructuringTests(unittest.IsolatedAsyncioTestCase):
         urls = [b.get("url") for row in inline for b in row if "url" in b]
 
         self.assertIn("menu:settings", cbs)
-        self.assertIn("menu:account", cbs)
         self.assertIn("menu:help", cbs)
+        self.assertNotIn("menu:account", cbs)
         self.assertTrue(any("t.me/Goodness_Forex1" in u for u in urls))
 
     async def test_emergency_stop_signals_and_autotrade(self):

@@ -98,7 +98,7 @@ def settings_menu_markup() -> dict[str, Any]:
             + row("🛑 Stop Balance (pause at)", "stop_balance", [("Off", "0"), ("$50", "50"), ("$100", "100"), ("$200", "200")])
             + row("📉 Daily stop-loss", "stop_loss", [("Off", "0"), ("$10", "10"), ("$25", "25"), ("$50", "50")])
             + row("🔁 Stake mode", "stake_mode", [("Fixed", "fixed"), ("Martingale x2/x4", "martingale")]))
-    rows.append([{"text": "🔙 Back", "callback_data": "menu:main"}, {"text": "🏠 Main Menu", "callback_data": "menu:main"}])
+    rows.append([{"text": "🔙 Back", "callback_data": "menu:settings_help"}, {"text": "🏠 Main Menu", "callback_data": "menu:main"}])
     return {"inline_keyboard": rows}
 
 
@@ -377,7 +377,7 @@ class AutotradeCommands:
         if self.roster is not None:
             self.roster.discard(uid)
 
-    def login_markup(self, uid: int) -> dict[str, Any]:
+    def login_markup(self, uid: int, is_admin: bool = False) -> dict[str, Any]:
         assert self.client is not None
         buttons = []
         link = self.client.pair_link(uid) if hasattr(self.client, "pair_link") else None
@@ -515,7 +515,7 @@ class AutotradeCommands:
             logger.warning("Auto-trade start from the menu failed (%s %s).", exc.status, exc.code)
             if exc.code == "reauth_required":
                 return False, ("Connect your Pocket Option account first: tap the button below, sign in, "
-                               "then tap 🤖 Start Auto-Trade again."), self.login_markup(uid)
+                               "then tap 🤖 Start Auto-Trade again."), self.login_markup(uid, is_admin=is_admin)
             return False, error_text(exc), None
         self._roster_add(uid)
         return True, str(stats.get("mode", "demo")).upper(), None
@@ -581,7 +581,7 @@ class AutotradeCommands:
             await self.reply(chat_id, PRIVATE_ONLY)
             return
         try:
-            await self._run(command, chat_id, int(sender_id), args.strip())
+            await self._run(command, chat_id, int(sender_id), args.strip(), is_admin=is_admin)
         except AutotradeError as exc:
             logger.warning("Autotrade %s failed (%s %s).", command, exc.status, exc.code)
             if command == "at_login":
@@ -617,7 +617,7 @@ class AutotradeCommands:
                 except Exception as delivery:
                     lab_event("LAB_OPERATION_FAILED", stage="telegram_response", exception_class=type(delivery).__name__, error_category="telegram_delivery")
 
-    async def _run_pair_flow(self, chat_id: int, uid: int) -> None:
+    async def _run_pair_flow(self, chat_id: int, uid: int, is_admin: bool = False) -> None:
         c = self.client
         assert c is not None
         link = None
@@ -631,7 +631,7 @@ class AutotradeCommands:
                 link = val
 
         if not link:
-            await self._run("at_pair_help", chat_id, uid, "")
+            await self._run("at_pair_help", chat_id, uid, "", is_admin=is_admin)
             return
 
         self.pairing_stages[uid] = "link_generated"
@@ -699,7 +699,7 @@ class AutotradeCommands:
             except Exception:
                 pass
 
-    async def _run(self, command: str, chat_id: int, uid: int, args: str) -> None:
+    async def _run(self, command: str, chat_id: int, uid: int, args: str, is_admin: bool = False) -> None:
         c = self.client
         assert c is not None
         if command == "autotrade":
@@ -707,7 +707,7 @@ class AutotradeCommands:
             await self.reply(chat_id, overview_text(stats) + "\n\nCommands: /at_login /at_start /at_stop "
                              "/at_stats /at_balance /at_set /at_live /at_demo /at_logout")
         elif command == "at_pair":
-            await self._run_pair_flow(chat_id, uid)
+            await self._run_pair_flow(chat_id, uid, is_admin=is_admin)
         elif command == "at_pair_status":
             data = await c.balance(uid, fresh=True) if hasattr(c, "balance") else {}
             value = data.get("balance") if isinstance(data, dict) else None
@@ -738,10 +738,12 @@ class AutotradeCommands:
             else:
                 text = (f"⚠️ {account} connection is not verified. "
                         "Complete pairing or reconnect, then check again. No trading has been started.")
+            pair_row = [{"text": "🌐 Pair in Browser", "callback_data": "at:pair"}]
+            if is_admin:
+                pair_row.append({"text": "🔑 Connect with SSID", "callback_data": "at:session"})
             markup = {"inline_keyboard": [
                 [{"text": "🔄 Check Again", "callback_data": "at:pair_status"}],
-                [{"text": "🌐 Pair in Browser", "callback_data": "at:pair"},
-                 {"text": "🔑 Connect with SSID", "callback_data": "at:session"}],
+                pair_row,
                 [{"text": "🔙 Back to Account", "callback_data": "menu:account"},
                  {"text": "🏠 Main Menu", "callback_data": "menu:main"}],
             ]}
@@ -790,7 +792,7 @@ class AutotradeCommands:
                     f"✅ Already connected ({connected}). Your saved session is reused, "
                     "so no new sign-in is needed: tap 🤖 Start Auto-Trade or send /at_start.\n\n"
                     "To switch or reconnect accounts, choose an option below:",
-                    self.login_markup(uid),
+                    self.login_markup(uid, is_admin=is_admin),
                 )
                 return
 
@@ -805,7 +807,7 @@ class AutotradeCommands:
                     link = val
 
             if link:
-                await self._run_pair_flow(chat_id, uid)
+                await self._run_pair_flow(chat_id, uid, is_admin=is_admin)
             else:
                 await self.login_reply(
                     chat_id,
@@ -817,7 +819,7 @@ class AutotradeCommands:
                     "🔐 <b>Connect with SSID</b>\n"
                     "Direct token connection: paste your raw Pocket Option session token starting with <code>42[\"auth\",...]</code>. "
                     "Stored encrypted; message deleted immediately.",
-                    self.login_markup(uid),
+                    self.login_markup(uid, is_admin=is_admin),
                 )
         elif command in ("at_session", "at_" + "ssid"):
             choice = args.lower()
@@ -840,10 +842,21 @@ class AutotradeCommands:
             await c.stop(uid)
             await self.reply(chat_id, "Your bot is stopped.")
         elif command == "at_stats":
-            await self.reply(chat_id, stats_text(await c.stats(uid)))
+            stats_data = await c.stats(uid)
+            markup = {"inline_keyboard": [
+                [{"text": "🔄 Refresh Stats", "callback_data": "at:stats"}],
+                [{"text": "🔙 Back to Trading", "callback_data": "menu:trading"},
+                 {"text": "🏠 Main Menu", "callback_data": "menu:main"}]
+            ]}
+            await self.reply(chat_id, stats_text(stats_data), markup=markup)
         elif command == "at_balance":
-            await self.reply(chat_id, "Checking your balance…")
-            await self.reply(chat_id, balance_text(await c.balance(uid, fresh=True)))
+            bal_data = await c.balance(uid, fresh=True)
+            markup = {"inline_keyboard": [
+                [{"text": "🔄 Refresh Balance", "callback_data": "at:balance"}],
+                [{"text": "🔙 Back to Account", "callback_data": "menu:account"},
+                 {"text": "🏠 Main Menu", "callback_data": "menu:main"}]
+            ]}
+            await self.reply(chat_id, balance_text(bal_data), markup=markup)
         elif command == "at_set":
             await self._set(chat_id, uid, args)
         elif command == "at_live":

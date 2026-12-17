@@ -41,22 +41,27 @@ ADMIN_COMMANDS = PUBLIC_COMMANDS + core.ADMIN_COMMANDS[len(core.PUBLIC_COMMANDS)
 MENU_PARENTS: dict[str, str] = {
     "account": "main",
     "trading": "main",
-    "assets_signals": "main",
-    "wallet": "main",
-    "settings_help": "main",
-    "connect": "account",
-    "signals": "trading",
-    "autotrade": "trading",
     "trading:status": "trading",
+    "trading:stats": "trading",
+    "signals": "trading",
+    "signals:prefs": "trading",
+    "autotrade": "trading",
+    "assets_signals": "main",
     "assets": "assets_signals",
     "autoselect": "assets_signals",
     "assets:current": "assets_signals",
+    "wallet": "main",
     "tokens": "wallet",
     "tokens:packages": "tokens",
     "tokens:history": "tokens",
     "referrals": "wallet",
+    "settings_help": "main",
     "settings": "settings_help",
     "help": "settings_help",
+    "admin:menu": "main",
+    "admin:ssid": "admin:menu",
+    "admin:controls": "admin:menu",
+    "lab:menu": "admin:menu",
     "at_step:account": "main",
     "at_step:stake": "at_step:account",
     "at_step:mode": "at_step:stake",
@@ -190,6 +195,7 @@ class TelegramCommandHandler(core.TelegramCommandHandler):
         self._photo_menus: set[int] = set()
         self._menu_context: dict[int, str] = {}
         self._last_incoming_message_id: dict[int, int] = {}
+        self._asset_selection_mode: dict[int, str] = {}
         self._token_service = token_service
         self._payment_service = payment_service
         self._referral_service = referral_service
@@ -292,7 +298,7 @@ class TelegramCommandHandler(core.TelegramCommandHandler):
             [("💎 Wallet & Referrals", "menu:wallet"), ("⚙️ Settings & Help", "menu:settings_help")],
         ]
         if chat_id is not None and sender_id is not None and self._is_admin(sender_id, chat_id):
-            rows.append([("🧪 Strategy Laboratory", "lab:menu")])
+            rows.append([("🧪 Strategy Laboratory", "admin:menu")])
         return keyboard(*rows)
 
     def _keyboard(self, chat_id):
@@ -511,28 +517,114 @@ class TelegramCommandHandler(core.TelegramCommandHandler):
                             logger.warning("Referral registration error: %s", exc)
         callback = update.get("callback_query")
         if isinstance(callback, Mapping):
-            data = str(callback.get("data", ""))
-            if (data.startswith("menu:") or data.startswith("help:") or
-                data.startswith("at_step:") or data.startswith("at:step_") or
-                data.startswith("at:set_kind:") or data in ("nav:back", "nav:cancel", "nav:main")):
+            chat_id = self._update_chat_id(update)
+            if chat_id is None:
+                return
+            sender = callback.get("from", {})
+            sender_id = sender.get("id") if isinstance(sender, Mapping) else None
+            message = callback.get("message", {})
+            message_id = message.get("message_id") if isinstance(message, Mapping) else None
+            known = self.menu_message_ids.get(chat_id)
+            if known is None and isinstance(message_id, int):
+                self.menu_message_ids[chat_id] = known = message_id   # adopt the menu after a restart
+            if message_id != known:
+                logger.debug("Ignoring stale callback from message %s (active: %s)", message_id, known)
                 callback_id = callback.get("id")
                 if callback_id is not None:
                     try:
                         await self.client.answer_callback(str(callback_id))
-                    except TelegramSendError as exc:
-                        logger.warning("Callback answer failed (%s).", type(exc).__name__)
-                chat_id = self._update_chat_id(update)
-                if chat_id is None:
+                    except TelegramSendError:
+                        pass
+                return
+            data = str(callback.get("data", ""))
+
+            # Admin authorization check: strictly block unauthorized callbacks
+            if data.startswith("admin:") or data == "lab" or data.startswith("lab:"):
+                callback_id = callback.get("id")
+                if callback_id is not None:
+                    try:
+                        await self.client.answer_callback(str(callback_id))
+                    except TelegramSendError:
+                        pass
+                if not self._is_admin(sender_id, chat_id):
+                    logger.warning("Unauthorized admin callback %s from sender %s in chat %s", data, sender_id, chat_id)
                     return
-                sender = callback.get("from", {})
-                sender_id = sender.get("id") if isinstance(sender, Mapping) else None
-                message = callback.get("message", {})
-                message_id = message.get("message_id") if isinstance(message, Mapping) else None
-                known = self.menu_message_ids.get(chat_id)
-                if known is None and isinstance(message_id, int):
-                    self.menu_message_ids[chat_id] = known = message_id   # adopt the menu after a restart
-                if message_id != known:
+
+            if data.startswith("admin:"):
+                callback_id = callback.get("id")
+                if callback_id is not None:
+                    try:
+                        await self.client.answer_callback(str(callback_id))
+                    except TelegramSendError:
+                        pass
+                action = data.removeprefix("admin:")
+                if action == "menu":
+                    task = asyncio.create_task(self._navigate_locked(chat_id, "admin:menu", sender_id))
+                elif action == "ssid":
+                    task = asyncio.create_task(self._navigate_locked(chat_id, "admin:ssid", sender_id))
+                elif action == "controls":
+                    task = asyncio.create_task(self._navigate_locked(chat_id, "admin:controls", sender_id))
+                elif action == "health":
+                    async def handle_health():
+                        report = await self._admin_report_with_payouts()
+                        await self._render_menu(
+                            chat_id,
+                            f"🩺 <b>Bot Health &amp; Metrics</b>\n\n<pre>{html.escape(report)}</pre>",
+                            keyboard([("🔄 Refresh", "admin:health"), ("🔙 Back to Controls", "admin:controls")])
+                        )
+                    task = asyncio.create_task(handle_health())
+                elif action == "subscribers":
+                    async def handle_subs():
+                        ids = await asyncio.to_thread(self.subscribers.subscribed_chat_ids)
+                        text = f"👥 <b>Active Subscribers:</b> {len(ids)}\n\nChats: " + ", ".join(map(str, ids))
+                        await self._render_menu(
+                            chat_id,
+                            text,
+                            keyboard([("🔄 Refresh", "admin:subscribers"), ("🔙 Back to Controls", "admin:controls")])
+                        )
+                    task = asyncio.create_task(handle_subs())
+                elif action == "pause":
+                    action_fn = getattr(self.scanner, "pause", None)
+                    if callable(action_fn):
+                        action_fn()
+                    task = asyncio.create_task(self._render_menu(
+                        chat_id,
+                        "⏸️ <b>Signal scanning is paused.</b>",
+                        keyboard([("▶️ Resume Scanner", "admin:resume"), ("🔙 Back to Controls", "admin:controls")])
+                    ))
+                elif action == "resume":
+                    action_fn = getattr(self.scanner, "resume", None)
+                    if callable(action_fn):
+                        action_fn()
+                    task = asyncio.create_task(self._render_menu(
+                        chat_id,
+                        "▶️ <b>Signal scanning has resumed.</b>",
+                        keyboard([("⏸️ Pause Scanner", "admin:pause"), ("🔙 Back to Controls", "admin:controls")])
+                    ))
+                elif action == "testsignal":
+                    async def handle_testsig():
+                        messages = await self.test_signal_provider() if self.test_signal_provider else []
+                        text = "\n\n".join(messages) or "Live test-signal pipeline unavailable."
+                        await self._render_menu(
+                            chat_id,
+                            f"📡 <b>Test Signal Pipeline</b>\n\n{text}",
+                            keyboard([("📡 Test Again", "admin:testsignal"), ("🔙 Back to Controls", "admin:controls")])
+                        )
+                    task = asyncio.create_task(handle_testsig())
+                elif action == "halt":
+                    task = asyncio.create_task(self._autotrade_safe("at_halt", chat_id, sender_id, "", True))
+                elif action == "resume_at":
+                    task = asyncio.create_task(self._autotrade_safe("at_resume", chat_id, sender_id, "", True))
+                else:
                     return
+                self._nav_tasks = getattr(self, "_nav_tasks", set())
+                self._nav_tasks.add(task)
+                task.add_done_callback(self._nav_tasks.discard)
+                return
+
+            if (data.startswith("menu:") or data.startswith("help:") or
+                data.startswith("at_step:") or data.startswith("at:step_") or
+                data.startswith("at:set_kind:") or data in ("nav:back", "nav:cancel", "nav:main")):
                 if data in ("nav:back", "menu:back"):
                     current = self._menu_context.get(chat_id, "main")
                     parent = MENU_PARENTS.get(current, "main")
@@ -640,7 +732,8 @@ class TelegramCommandHandler(core.TelegramCommandHandler):
                     _, _, field, value = data.split(":")
                     command, args = "at_set", f"{field} {value}"
                 if command and private:
-                    work = self._autotrade_safe(command, chat_id, int(sender_id), args, False)
+                    is_admin = self._is_admin(sender_id, chat_id)
+                    work = self._autotrade_safe(command, chat_id, int(sender_id), args, is_admin)
                     if getattr(self, "background_selection", False):
                         task = asyncio.create_task(work)
                         self._nav_tasks = getattr(self, "_nav_tasks", set())
@@ -713,6 +806,60 @@ class TelegramCommandHandler(core.TelegramCommandHandler):
                 return
         await super()._handle_update(update)
 
+    async def _select_asset(self, chat_id: int, asset_id: str) -> None:
+        from market_assets import CATALOG_BY_ID, CATEGORIES
+        asset = CATALOG_BY_ID.get(asset_id)
+        if asset is None:
+            await self._show_categories(chat_id)
+            return
+        name = html.escape(asset.name, quote=False)
+        category_index = str(CATEGORIES.index(asset.category))
+        await self._render_menu(
+            chat_id,
+            f"Checking {name}…",
+            {"inline_keyboard": [[{"text": "Back", "callback_data": "assetback"}]]},
+        )
+        select = getattr(self.scanner, "select_asset", None)
+        try:
+            live = await select(chat_id, asset_id) if callable(select) else None
+        except Exception as exc:
+            logger.warning("Asset selection failed (%s).", type(exc).__name__)
+            live = None
+        if not live:
+            await self._show_category(
+                chat_id, category_index, f"{name} isn't available right now.\n\n"
+            )
+            return
+        if self._is_auto(chat_id) and self._autotrade_allowed(chat_id) and self.autotrade and self.autotrade.client:
+            try:
+                await self.autotrade.client.update_settings(int(chat_id), {"symbol_otc": live.symbol})
+            except Exception as exc:
+                logger.debug("Could not synchronize autotrade symbol (%s).", type(exc).__name__)
+
+        self._asset_selection_mode[chat_id] = "Manual"
+        payout_val = getattr(live, "payout", None)
+        payout_str = f"{payout_val}%" if payout_val is not None else "≥80%"
+        text = (
+            f"Selected {name}.\n"
+            "📡 Signals is on: you get signal cards (Setup, direction, expiration, payout). No trades are placed.\n\n"
+            f"• <b>Payout:</b> {payout_str}\n"
+            f"• <b>Category:</b> {asset.category}\n"
+            f"• <b>Selection Mode:</b> Manual\n"
+            f"• <b>Status:</b> Locked &amp; Ready for Trading ✅\n\n"
+            "Tap <b>Confirm &amp; Go to Trading</b> to configure or start trading:"
+        )
+        mode_row = [("📡 Signals ✅", "mode:signals")]
+        if self._autotrade_allowed(chat_id):
+            mode_row.append(("🤖 Auto Trade", "mode:autotrade"))
+        rows = [
+            [("✅ Confirm & Go to Trading", "menu:trading")],
+            mode_row,
+            [("🔀 Choose Another Asset", "menu:assets"), ("🎯 Auto-Select Best Asset", "menu:autoselect")],
+            [("🔙 Back to Assets", "menu:assets_signals"), ("🏠 Main Menu", "menu:main")]
+        ]
+        markup = keyboard(*rows)
+        await self._render_menu(chat_id, text, markup)
+
     async def _auto_select(self, chat_id):
         await self._render_menu(chat_id, "⚡ <b>Scanning Market Assets</b>\nAnalyzing open assets with payout ≥80% for the cleanest trend…",
                                 keyboard([("🔙 Back", "menu:main")]))
@@ -738,9 +885,11 @@ class TelegramCommandHandler(core.TelegramCommandHandler):
             "<i>Past market structure does not guarantee future profitability.</i>\n\n"
             "Choose your next action:"
         )
+        self._asset_selection_mode[chat_id] = "Automatic"
         markup = keyboard(
-            [("🤖 Auto-Trade", "menu:autotrade"), ("📊 Signal Mode", "menu:signals")],
-            [("🔀 Choose Another Asset", "menu:assets"), ("🏠 Main Menu", "menu:main")]
+            [("✅ Confirm & Go to Trading", "menu:trading")],
+            [("🔀 Choose Another Asset", "menu:assets"), ("🎯 Scan Again", "menu:autoselect")],
+            [("🔙 Back to Assets", "menu:assets_signals"), ("🏠 Main Menu", "menu:main")]
         )
         await self._render_menu(chat_id, text, markup)
 
@@ -852,8 +1001,7 @@ class TelegramCommandHandler(core.TelegramCommandHandler):
                 "Demo and Real account sessions are maintained independently."
             )
             markup = keyboard(
-                [("🔐 Login / Connect Account", "at:login")],
-                [("🌐 Pair in Browser", "at:pair"), ("🔑 Connect with SSID", "at:session")],
+                [("🌐 Pair in Browser", "at:pair")],
                 [("🔄 Check Connection Status", "at:pair_status")],
                 [("🧪 Demo Account", "at:set_kind:demo"), ("💵 Real Account", "at:set_kind:live")],
                 [("📊 Account Balance", "at:balance")],
@@ -872,12 +1020,13 @@ class TelegramCommandHandler(core.TelegramCommandHandler):
                 f"• <b>Selected Asset:</b> {asset_name}\n"
                 f"• <b>Signal Mode:</b> {'Active 🟢' if subscribed else 'Paused ⚪'}\n"
                 f"• <b>Auto-Trade:</b> {'Active 🟢' if is_auto else 'Idle ⚪'}\n\n"
-                "Select an option below to manage signals, configure auto-trading, or inspect live execution status:"
+                "Select a trading mode, review statistics, or adjust signal preferences below:"
             )
             markup = keyboard(
-                [("📡 Signal Mode", "menu:signals"), ("🤖 Auto-Trade", "menu:autotrade")],
-                [("📋 Active Trading Status", "menu:trading:status")],
-                [("📜 Trading History", "at:stats"), ("🛑 Stop Trading", "signals:stop")],
+                [("📡 Signals Mode", "menu:signals"), ("🤖 Auto-Trade Mode", "menu:autotrade")],
+                [("📊 Trading Stats & Balance", "menu:trading:stats")],
+                [("📋 Active Trading Status", "menu:trading:status"), ("⚙️ Signal Preferences", "menu:signals:prefs")],
+                [("🛑 Stop All Trading", "signals:stop")],
                 [("🔙 Back to Main Menu", "menu:main")]
             )
             await self._render_menu(chat_id, text, markup)
@@ -922,20 +1071,89 @@ class TelegramCommandHandler(core.TelegramCommandHandler):
                 [("🔙 Back to Trading", "menu:trading"), ("🏠 Main Menu", "menu:main")]
             )
             await self._render_menu(chat_id, text, markup)
+        elif target in ("trading:stats", "menu:trading:stats"):
+            stats = {}
+            balance_str = "Not available"
+            kind_str = "Demo"
+            if self.autotrade_enabled and self.autotrade and self.autotrade.client:
+                try:
+                    stats = await self.autotrade.client.stats(int(chat_id))
+                    settings = stats.get("settings", {})
+                    kind_str = "Real" if settings.get("mode") == "live" else "Demo"
+                except Exception:
+                    pass
+                try:
+                    bal_data = await self.autotrade.client.balance(int(chat_id), fresh=False)
+                    if bal_data and bal_data.get("balance") is not None and not bal_data.get("error"):
+                        balance_str = f"${bal_data['balance']:,.2f} ({bal_data.get('account', kind_str).title()})"
+                except Exception:
+                    pass
+            today = stats.get("today", {}) if isinstance(stats, dict) else {}
+            trades = today.get("trades", 0)
+            wins = today.get("wins", 0)
+            losses = today.get("losses", 0)
+            win_rate = f"{(wins / trades * 100):.1f}%" if trades > 0 else "N/A"
+            pnl = float(today.get("pnl", 0.0))
+            streak = today.get("win_streak", 0)
+            subscriber = self.subscribers.subscribers.get(chat_id)
+            asset_name = self._asset_name(subscriber) if subscriber else "Not selected"
+            smode = str(stats.get("settings", {}).get("stake_mode", "fixed")).title()
+            text = (
+                "📊 <b>Trading Stats &amp; Balance</b>\n\n"
+                f"• <b>Active Asset:</b> {asset_name}\n"
+                f"• <b>Account Mode:</b> {kind_str}\n"
+                f"• <b>Verified Balance:</b> {balance_str}\n"
+                f"• <b>Trading Mode:</b> {smode}\n"
+                f"• <b>Today's Trades:</b> {trades}\n"
+                f"• <b>Wins:</b> {wins} | <b>Losses:</b> {losses}\n"
+                f"• <b>Win Rate:</b> {win_rate}\n"
+                f"• <b>Realized P/L:</b> ${pnl:+,.2f}\n"
+                f"• <b>Win Streak:</b> {streak}\n\n"
+                "<i>Authoritative statistics read directly from the G-Bot trade ledger.</i>"
+            )
+            markup = keyboard(
+                [("🔄 Refresh Stats", "menu:trading:stats"), ("📋 Active Diagnostics", "menu:trading:status")],
+                [("🛑 Stop Trading", "signals:stop")],
+                [("🔙 Back to Trading", "menu:trading"), ("🏠 Main Menu", "menu:main")]
+            )
+            await self._render_menu(chat_id, text, markup)
+        elif target in ("signals:prefs", "menu:signals:prefs"):
+            subscriber = self.subscribers.subscribers.get(chat_id)
+            subscribed = bool(subscriber and subscriber.subscribed)
+            asset_name = self._asset_name(subscriber) if subscriber else "Not selected"
+            selected_id = getattr(subscriber, "selected_asset", None)
+            payout_info = await self._payout_line(selected_id) if selected_id else "Payout: N/A"
+            text = (
+                "⚙️ <b>Signal Preferences</b>\n\n"
+                f"• <b>Selected Asset:</b> {asset_name}\n"
+                f"• <b>{payout_info}</b>\n"
+                f"• <b>Signal Delivery:</b> {'Active 🟢' if subscribed else 'Paused ⚪'}\n"
+                "• <b>Strategy:</b> Closed 1-minute candle price action\n"
+                "• <b>Payout Filter:</b> ≥80% minimum payout required\n\n"
+                "Manage your real-time signal alerts:"
+            )
+            buttons = []
+            if subscribed:
+                buttons.append([("🛑 Stop Signals", "signals:stop"), ("🔀 Change Asset", "menu:assets")])
+            else:
+                buttons.append([("📡 Activate Signals", "mode:signals"), ("🔀 Choose Asset", "menu:assets")])
+            buttons.append([("🎯 Auto-Select Best Asset", "menu:autoselect")])
+            buttons.append([("🔙 Back to Trading", "menu:trading"), ("🏠 Main Menu", "menu:main")])
+            await self._render_menu(chat_id, text, keyboard(*buttons))
         elif target in ("assets_signals", "menu:assets_signals"):
             subscriber = self.subscribers.subscribers.get(chat_id)
             asset_name = self._asset_name(subscriber) if subscriber else "Not selected"
             text = (
-                "🎯 <b>Assets & Signals</b>\n\n"
+                "🎯 <b>Assets</b>\n\n"
                 f"• <b>Current Asset:</b> {asset_name}\n\n"
-                "• <b>Auto-Select:</b> Evaluates open assets with payout ≥80% using Strategy Compatibility Scoring (SCS) and selects the cleanest trend.\n"
-                "• <b>Manual Selection:</b> Choose specific Currencies, Commodities, Stocks or Crypto pairs.\n\n"
+                "• <b>Auto-Select:</b> Evaluates open assets with payout ≥80% using Strategy Compatibility Scoring (SCS) and locks the cleanest trend.\n"
+                "• <b>Manual Selection:</b> Choose from Currencies, Crypto, Commodities, Stocks, or Indices.\n\n"
                 "Choose an action:"
             )
             markup = keyboard(
                 [("🎯 Auto-Select Best Asset", "menu:autoselect")],
                 [("🔀 Choose Asset Manually", "menu:assets")],
-                [("📊 Current Selected Asset", "menu:assets:current"), ("📡 Signal Preferences", "menu:signals")],
+                [("📊 View Current Asset", "menu:assets:current")],
                 [("🔙 Back to Main Menu", "menu:main")]
             )
             await self._render_menu(chat_id, text, markup)
@@ -943,19 +1161,24 @@ class TelegramCommandHandler(core.TelegramCommandHandler):
             subscriber = self.subscribers.subscribers.get(chat_id)
             asset_name = self._asset_name(subscriber) if subscriber else "Not selected"
             selected_id = getattr(subscriber, "selected_asset", None)
+            mode = getattr(self, "_asset_selection_mode", {}).get(chat_id, "Manual" if selected_id else "None")
             payout_info = await self._payout_line(selected_id) if selected_id else "Payout: N/A"
+            locked_str = "Locked & Ready ✅" if selected_id else "Not Selected ⚪"
+            eligible_str = "Eligible for Trading (Payout ≥80%, Market Open ✅)" if selected_id else "Select an asset to trade"
             text = (
                 f"📊 <b>Current Selected Asset: {asset_name}</b>\n\n"
-                f"• <b>{payout_info}</b>\n"
-                f"• <b>Status:</b> {'Active in Scanner' if selected_id else 'No asset selected'}\n\n"
-                "What would you like to do with this asset?"
+                f"• <b>Payout:</b> {payout_info}\n"
+                f"• <b>Selection Mode:</b> {mode}\n"
+                f"• <b>Lock Status:</b> {locked_str}\n"
+                f"• <b>Trading Eligibility:</b> {eligible_str}\n\n"
+                "Asset selection is separate from trade execution. Choose an action:"
             )
-            markup = keyboard(
-                [("🤖 Auto-Trade", "menu:autotrade"), ("📊 Signal Mode", "menu:signals")],
-                [("🔀 Change Asset", "menu:assets"), ("🎯 Auto-Select Best Asset", "menu:autoselect")],
-                [("🔙 Back to Assets & Signals", "menu:assets_signals"), ("🏠 Main Menu", "menu:main")]
-            )
-            await self._render_menu(chat_id, text, markup)
+            buttons = []
+            if selected_id:
+                buttons.append([("✅ Confirm & Go to Trading", "menu:trading")])
+            buttons.append([("🎯 Auto-Select Best Asset", "menu:autoselect"), ("🔀 Choose Asset Manually", "menu:assets")])
+            buttons.append([("🔙 Back to Assets", "menu:assets_signals"), ("🏠 Main Menu", "menu:main")])
+            await self._render_menu(chat_id, text, keyboard(*buttons))
         elif target in ("wallet", "menu:wallet"):
             from tokens.admin import is_admin_telegram_id
             uid = sender_id or chat_id
@@ -1009,12 +1232,61 @@ class TelegramCommandHandler(core.TelegramCommandHandler):
         elif target in ("settings_help", "menu:settings_help"):
             text = (
                 "⚙️ <b>Settings & Help Centre</b>\n\n"
-                "Configure your trading preferences, manage account parameters, browse documentation, or reach out to official support:"
+                "Configure your trading preferences, browse documentation, or reach out to official support:"
             )
             markup = keyboard(
-                [("⚙️ Trading Preferences", "menu:settings"), ("👤 Account Settings", "menu:account")],
+                [("⚙️ Trading Preferences", "menu:settings")],
                 [("📚 Help Centre", "menu:help"), ("💬 Contact Support", f"url:{SUPPORT_TELEGRAM_URL}")],
                 [("🔙 Back to Main Menu", "menu:main")]
+            )
+            await self._render_menu(chat_id, text, markup)
+        elif target in ("admin:menu", "menu:admin"):
+            if not self._is_admin(sender_id, chat_id):
+                logger.warning("Unauthorized admin menu access from %s in %s", sender_id, chat_id)
+                return
+            text = (
+                "🧪 <b>Administrator Control Centre</b>\n\n"
+                "Authorized administrator tools for G-Bot and Auto-Trade operations:\n\n"
+                "• <b>Strategy Laboratory:</b> Advanced regimes, experiments &amp; shadow metrics.\n"
+                "• <b>Manual Session / SSID Tools:</b> Manual Pocket Option session token tools.\n"
+                "• <b>Bot Health &amp; Controls:</b> Service metrics, scanner pause/resume &amp; autotrade halt/resume.\n\n"
+                "Select an administrative section:"
+            )
+            markup = keyboard(
+                [("🧪 Strategy Laboratory", "lab:menu")],
+                [("🔑 Manual Session / SSID Tools", "admin:ssid")],
+                [("🛠️ Bot Health & Controls", "admin:controls")],
+                [("🔙 Back to Main Menu", "menu:main")]
+            )
+            await self._render_menu(chat_id, text, markup)
+        elif target == "admin:ssid":
+            if not self._is_admin(sender_id, chat_id):
+                return
+            text = (
+                "🔑 <b>Administrator Manual Session / SSID Tools</b>\n\n"
+                "Connect or inspect Pocket Option session tokens manually.\n"
+                "Raw SSID frames starting with <code>42[\"auth\",...]</code> are encrypted on arrival and deleted from chat.\n\n"
+                "Choose an action:"
+            )
+            markup = keyboard(
+                [("🔑 Connect Demo SSID", "at:session:demo"), ("🔑 Connect Real SSID", "at:session:real")],
+                [("🔄 Check Session Status", "at:pair_status")],
+                [("🔙 Back to Admin Menu", "admin:menu"), ("🏠 Main Menu", "menu:main")]
+            )
+            await self._render_menu(chat_id, text, markup)
+        elif target == "admin:controls":
+            if not self._is_admin(sender_id, chat_id):
+                return
+            text = (
+                "🛠️ <b>Bot Health &amp; Operational Controls</b>\n\n"
+                "Monitor system health and control background scanner and auto-trade services:"
+            )
+            markup = keyboard(
+                [("🩺 Bot Health", "admin:health"), ("👥 Active Subscribers", "admin:subscribers")],
+                [("⏸️ Pause Scanner", "admin:pause"), ("▶️ Resume Scanner", "admin:resume")],
+                [("📡 Send Test Signal", "admin:testsignal")],
+                [("🛑 Halt All Auto-Trade", "admin:halt"), ("🚀 Resume Auto-Trade", "admin:resume_at")],
+                [("🔙 Back to Admin Menu", "admin:menu"), ("🏠 Main Menu", "menu:main")]
             )
             await self._render_menu(chat_id, text, markup)
         elif target in ("settings", "at_set"):
