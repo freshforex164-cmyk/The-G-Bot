@@ -674,7 +674,7 @@ async def run_serve() -> None:
         bot,
         subscribers,
         admin_id=admin_id,
-        referral_link=os.environ.get("REFERRAL_LINK") or os.environ.get("POCKET_OPTION_REGISTRATION_URL") or os.environ.get("POCKET_OPTION_AFFILIATE_URL"),
+        referral_link=os.environ.get("POCKET_OPTION_REGISTRATION_URL") or os.environ.get("REFERRAL_LINK") or os.environ.get("POCKET_OPTION_AFFILIATE_URL"),
         scanner=scanner,
         fanout=fanout,
         admin_chat_id=admin_chat_id,

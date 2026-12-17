@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import logging
+import os
 import secrets
 from datetime import datetime, timezone
 from typing import Any
@@ -43,6 +44,46 @@ class ReferralService:
         ref_code = ReferralCode(user_id=user_id, code=code, created_at=datetime.now(timezone.utc))
         await self.repo.save_code(ref_code)
         return code
+
+    def get_pocket_option_registration_url(self) -> str:
+        """Return runtime administrator-configured Pocket Option registration link."""
+        env_po = os.environ.get("POCKET_OPTION_REGISTRATION_URL", "").strip()
+        if env_po:
+            return env_po
+        cfg_po = getattr(self.config, "pocket_option_registration_url", "").strip()
+        if cfg_po:
+            return cfg_po
+        return (
+            os.environ.get("REFERRAL_LINK", "").strip()
+            or os.environ.get("POCKET_OPTION_AFFILIATE_URL", "").strip()
+            or ""
+        )
+
+    def build_invitation_message(self, personal_link: str, pocket_option_url: str | None = None) -> str:
+        """Format referral invitation message containing personal referral link and Pocket Option registration link."""
+        po_url = (
+            pocket_option_url
+            if pocket_option_url is not None
+            else self.get_pocket_option_registration_url()
+        ).strip()
+        if po_url:
+            return (
+                "🚀 Join me on G-Bot!\n\n"
+                "Use my referral link to join and get started:\n\n"
+                f"{personal_link}\n\n"
+                "👇 Create a Pocket Option account here:\n\n"
+                f"{po_url}"
+            )
+        return (
+            "🚀 Join me on G-Bot!\n\n"
+            "Use my referral link to join and get started:\n\n"
+            f"{personal_link}"
+        )
+
+    async def get_referral_invitation(self, user_id: str, bot_username: str | None = None) -> str:
+        """Generate formatted referral invitation message for a user."""
+        link = await self.get_referral_link(user_id, bot_username=bot_username)
+        return self.build_invitation_message(link)
 
     async def get_referral_link(self, user_id: str, bot_username: str | None = None) -> str:
         """Generate Telegram deep-link for the user using the actual bot username."""
@@ -284,9 +325,15 @@ class ReferralService:
         link = await self.get_referral_link(user_id)
         counts = await self.repo.count_attributions_by_referrer(user_id)
         recent = await self.get_referral_history(user_id, limit=5)
+        po_url = self.get_pocket_option_registration_url()
+        invitation_message = self.build_invitation_message(link, po_url)
         return {
             "code": code,
             "link": link,
+            "pocket_option_registration_url": po_url,
+            "pocket_option_url": po_url,
+            "invitation_message": invitation_message,
+            "share_message": invitation_message,
             "total": counts["total"],
             "pending": counts["pending"],
             "qualified": counts["qualified"],

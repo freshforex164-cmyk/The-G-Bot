@@ -453,8 +453,14 @@ class TelegramCommandHandler(core.TelegramCommandHandler):
             "<i>Registration through the link is encouraged but optional — connecting any valid Pocket Option account qualifies for the 100-token reward!</i>"
         )
         buttons = []
-        if self.referral_link:
-            buttons.append([("📝 Register on Pocket Option", f"url:{self.referral_link}")])
+        reg_url = (
+            os.environ.get("POCKET_OPTION_REGISTRATION_URL", "").strip()
+            or getattr(self, "referral_link", None)
+            or os.environ.get("REFERRAL_LINK", "").strip()
+            or os.environ.get("POCKET_OPTION_AFFILIATE_URL", "").strip()
+        )
+        if reg_url:
+            buttons.append([("📝 Register on Pocket Option", f"url:{reg_url}")])
         buttons.append([("🔗 I Already Have an Account", "at:pair")])
         buttons.append([("🏠 Main Menu", "menu:main")])
         kb = keyboard(*buttons)
@@ -1258,8 +1264,16 @@ class TelegramCommandHandler(core.TelegramCommandHandler):
             uid = sender_id or chat_id
             uid_str = f"tg:{uid}"
             stats = await self.referral_service.get_referral_stats(uid_str)
-            share_text = urllib.parse.quote("Join G-Bot for algorithmic Pocket Option trading and get 100 free tokens!")
-            share_url = f"https://t.me/share/url?url={urllib.parse.quote(stats['link'])}&text={share_text}"
+            po_url = (
+                os.environ.get("POCKET_OPTION_REGISTRATION_URL", "").strip()
+                or getattr(self, "referral_link", None)
+                or stats.get("pocket_option_registration_url", "")
+                or os.environ.get("REFERRAL_LINK", "").strip()
+                or os.environ.get("POCKET_OPTION_AFFILIATE_URL", "").strip()
+                or ""
+            )
+            share_message = self.referral_service.build_invitation_message(stats["link"], po_url)
+            share_url = f"https://t.me/share/url?text={urllib.parse.quote(share_message)}"
 
             history_lines = ""
             recent = stats.get("recent") or []
@@ -1285,10 +1299,16 @@ class TelegramCommandHandler(core.TelegramCommandHandler):
                 else "Referral attribution is active. Automated token reward distribution will be activated in an upcoming release once commercial policy is finalized by the administrator."
             )
 
+            po_section = (
+                f"\n👇 Create a Pocket Option account here:\n{html.escape(po_url)}\n"
+                if po_url
+                else ""
+            )
             text = (
                 "🔗 <b>G-Bot Referral Programme</b>\n\n"
                 "Invite fellow traders using your personal referral link:\n"
-                f"<code>{stats['link']}</code>\n\n"
+                f"<code>{stats['link']}</code>\n"
+                f"{po_section}\n"
                 "🎁 <b>Reward Policy:</b>\n"
                 "You and your referred friend each receive <b>100 Auto-Trade tokens</b> when they connect and verify their Pocket Option account.\n\n"
                 "📊 <b>Your Referral Statistics:</b>\n"
