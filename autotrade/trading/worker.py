@@ -383,6 +383,15 @@ class UserWorker:
         if self._sequence and isinstance(self._sequence, MartingaleSequenceRecord):
             self._sequence.status = MartingaleStatus.PAUSED
             self._sequence.recovery_pending = True
+            try:
+                asyncio.create_task(self._repo.update_martingale_sequence(
+                    self._sequence.sequence_id,
+                    status=MartingaleStatus.PAUSED,
+                    recovery_pending=True,
+                    updated_at=self._clock.utcnow(),
+                ))
+            except Exception:
+                pass
 
     def apply_settings(self, s: TradingSettings) -> None:
         self.assert_configuration_change(s)
@@ -899,6 +908,10 @@ class UserWorker:
                 if d.meta.get("sequence_id") != self._sequence["id"] or d.asset != self._sequence["asset"]:
                     self._note("sequence_identity_mismatch")
                     return
+                if isinstance(self._sequence, MartingaleSequenceRecord):
+                    if self._sequence.status not in (MartingaleStatus.RECOVERY_PENDING, MartingaleStatus.PAUSED) or not self._sequence.recovery_pending:
+                        self._note("recovery_not_pending")
+                        return
                 approved_at = d.meta.get("mrvc_approved_at") or d.meta.get("msa_approved_at")
                 if approved_at is None or self._clock.utcnow().timestamp() - approved_at >= 60:
                     self._note("mrvc_approval_stale")
@@ -1312,6 +1325,10 @@ class UserWorker:
 
     async def _restore_martingale_sequence(self, broker: BrokerClient, mode: str) -> None:
         """On worker startup/reconnect, restore active Martingale sequence and reconcile any uncertain trades."""
+        if self._effective_settings(self.settings).stake_mode != "martingale":
+            log.info("Skipping Martingale sequence restoration for user %s: current stake mode is %s",
+                     self.user_id, self.settings.stake_mode)
+            return
         seq = await self._repo.get_active_martingale_sequence(self.user_id, mode)
         if not seq:
             return
@@ -1368,6 +1385,22 @@ class UserWorker:
                         self._sequence = None
                         self._martingale_active = False
                         return
+                elif out.result == "draw":
+                    seq.accumulated_pnl = round(seq.accumulated_pnl + (profit or 0.0), 2)
+                    seq.last_confirmed_outcome = "draw"
+                    if seq.current_step == 0:
+                        seq.status = MartingaleStatus.COMPLETED_SUCCESS
+                        seq.recovery_pending = False
+                        await self._repo.update_martingale_sequence(seq.sequence_id, status=seq.status, accumulated_pnl=seq.accumulated_pnl, last_confirmed_outcome="draw", recovery_pending=False, updated_at=self._clock.utcnow())
+                        self.stakes.step = 0
+                        self._sequence = None
+                        self._martingale_active = False
+                        return
+                    else:
+                        seq.status = MartingaleStatus.RECOVERY_PENDING
+                        seq.recovery_pending = True
+                        seq.current_stake = self.settings.ladder_stake(seq.current_step)
+                        await self._repo.update_martingale_sequence(seq.sequence_id, status=seq.status, current_step=seq.current_step, current_stake=seq.current_stake, accumulated_pnl=seq.accumulated_pnl, last_confirmed_outcome="draw", recovery_pending=True, updated_at=self._clock.utcnow())
 
         if seq.status in (MartingaleStatus.RECOVERY_PENDING, MartingaleStatus.PAUSED) and seq.recovery_pending and not self._stop.is_set():
             seq.status = MartingaleStatus.RECOVERY_PENDING
@@ -1491,7 +1524,7 @@ class UserWorker:
                 await self._on_settled(info.get("mode") or self.settings.mode)
                 if not self._rotation_pending and info.get("settings", self.settings) == self.settings:
                     recover = self._recovery_decision(out.result, info)
-                completed = recover is None and out.result in ("win", "loss")
+                completed = recover is None and out.result in ("win", "loss", "draw")
             else:
                 # Bounded reconciliation failed / settlement is unknown
                 await self._repo.update_trade(self.user_id, ref, status="unknown", error="settlement_unresolved")
@@ -1521,7 +1554,7 @@ class UserWorker:
                     self._sequence.status = MartingaleStatus.PAUSED if self._stop.is_set() else MartingaleStatus.RECOVERY_PENDING
                     self._sequence.recovery_pending = True
                     self._sequence.accumulated_pnl = round(self._sequence.accumulated_pnl + (profit or 0.0), 2)
-                    self._sequence.last_confirmed_outcome = "loss"
+                    self._sequence.last_confirmed_outcome = out.result if out else "loss"
                     await self._repo.update_martingale_sequence(
                         self._sequence.sequence_id,
                         current_step=self._sequence.current_step,
@@ -1536,7 +1569,7 @@ class UserWorker:
                     self._recovery_pending = (recover, {**info, "ref": ref})
                     await self._process_recovery(broker)
             elif completed:
-                status = MartingaleStatus.COMPLETED_SUCCESS if (out and out.result == "win") else MartingaleStatus.COMPLETED_LOSS
+                status = MartingaleStatus.COMPLETED_SUCCESS if (out and out.result in ("win", "draw")) else MartingaleStatus.COMPLETED_LOSS
                 if isinstance(self._sequence, MartingaleSequenceRecord):
                     self._sequence.status = status
                     self._sequence.accumulated_pnl = round(self._sequence.accumulated_pnl + (profit or 0.0), 2)
@@ -1558,7 +1591,7 @@ class UserWorker:
                 self.stakes.step = 0
             else:
                 # Settlement is unknown or unresolved
-                status = MartingaleStatus.SETTLEMENT_UNKNOWN if (out and out.result == "unknown") else "unresolved"
+                status = MartingaleStatus.SETTLEMENT_UNKNOWN
                 if isinstance(self._sequence, MartingaleSequenceRecord):
                     self._sequence.status = status
                     self._sequence.recovery_pending = False
@@ -1796,6 +1829,12 @@ class UserWorker:
     async def _process_recovery(self, broker: BrokerClient) -> None:
         if not self._recovery_pending or self._trackers or self._stop.is_set():
             return
+        if self._sequence and isinstance(self._sequence, MartingaleSequenceRecord):
+            if self._sequence.status not in (MartingaleStatus.RECOVERY_PENDING, MartingaleStatus.PAUSED) or not self._sequence.recovery_pending:
+                log.info("Recovery aborted for sequence %s: status is %s (recovery_pending=%s)",
+                         self._sequence.sequence_id, self._sequence.status, self._sequence.recovery_pending)
+                self._recovery_pending = None
+                return
         recover, info = self._recovery_pending
         ref = info.get("ref", "")
         now = self._clock.utcnow().timestamp()
