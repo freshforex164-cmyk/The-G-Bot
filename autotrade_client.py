@@ -193,18 +193,26 @@ class AutotradeClient:
                 request.add_header("X-Lab-Correlation-ID", current[0])
         if data is not None:
             request.add_header("Content-Type", "application/json")
-        try:
-            with self._open(request, timeout=timeout) as response:
-                raw = response.read()
+        attempts = 3 if method in ("GET", "HEAD") else 1
+        last_exc = None
+        for attempt in range(attempts):
+            try:
+                with self._open(request, timeout=timeout) as response:
+                    raw = response.read()
+                    if lab_request:
+                        event("LAB_API_RESPONSE_RECEIVED", http_status=getattr(response, "status", 200))
+                    return json.loads(raw) if raw else None
+            except urllib.error.HTTPError as exc:
                 if lab_request:
-                    event("LAB_API_RESPONSE_RECEIVED", http_status=getattr(response, "status", 200))
-        except urllib.error.HTTPError as exc:
-            if lab_request:
-                event("LAB_API_RESPONSE_RECEIVED", http_status=exc.code)
-            raise self._error(exc.code, exc.read()) from None
-        except (urllib.error.URLError, OSError, TimeoutError):
-            raise AutotradeError(0, "unreachable") from None
-        return json.loads(raw) if raw else None
+                    event("LAB_API_RESPONSE_RECEIVED", http_status=exc.code)
+                raise self._error(exc.code, exc.read()) from None
+            except (urllib.error.URLError, OSError, TimeoutError) as exc:
+                last_exc = exc
+                if attempt + 1 < attempts:
+                    time.sleep(0.3 * (2 ** attempt))
+                    continue
+                raise AutotradeError(0, "unreachable", str(exc)) from None
+        raise AutotradeError(0, "unreachable", str(last_exc)) from None
 
     @staticmethod
     def _error(status: int, raw: bytes) -> AutotradeError:
@@ -225,6 +233,25 @@ class AutotradeClient:
                     admin: bool = False, timeout: float | None = None, scope: str = "full") -> Any:
         token = self.token(telegram_user_id, admin=admin, scope=scope)
         return await asyncio.to_thread(self._request_sync, method, path, token, body, timeout or self._timeout)
+
+    async def health(self, timeout: float = 3.0) -> dict[str, Any] | None:
+        """Check the autotrade service health without authentication."""
+        try:
+            return await self._call("GET", "/healthz", None, timeout=timeout, scope="service")
+        except Exception:
+            return None
+
+    async def is_ready(self, timeout: float = 3.0) -> bool:
+        h = await self.health(timeout=timeout)
+        return bool(h and h.get("ok"))
+
+    async def wait_until_ready(self, timeout: float = 15.0) -> bool:
+        start = time.monotonic()
+        while time.monotonic() - start < timeout:
+            if await self.is_ready(timeout=2.0):
+                return True
+            await asyncio.sleep(0.5)
+        return False
 
     async def start(self, uid: int | str) -> dict[str, Any]:
         return await self._call("POST", "/trading/start", uid)

@@ -151,6 +151,11 @@ class PocketOptionBroker:
             raise PocketOptionAuthenticationError(
                 f"{self.secret_name} has an invalid SSID format ({exc})."
             ) from None
+        except (TimeoutError, asyncio.TimeoutError, ConnectionError, OSError) as exc:
+            self._health_state = ConnectionHealthState.BROKER_CONNECTING
+            raise PocketOptionConnectionError(
+                f"Pocket Option connection timed out or failed during network handshake ({type(exc).__name__})."
+            ) from None
         except Exception as exc:
             self._health_state = ConnectionHealthState.AUTHENTICATION_FAILED
             raise PocketOptionAuthenticationError(

@@ -664,15 +664,30 @@ def create_app(rt: Runtime, auth: Callable[..., Principal] | None = None, *,
             body_dict["uid"] = 0
             raw = "42" + json.dumps(["auth", body_dict], separators=(",", ":"))
         broker_uid = str(body_dict.get("uid")) if body_dict and body_dict.get("uid") not in (None, 0, "0") else None
+        from ..auth.ssid import DEMO_KIND, REAL_KIND, with_kind
+        companion_kind = DEMO_KIND if target_kind == REAL_KIND else REAL_KIND
+        companion_raw = with_kind(raw, companion_kind)
+
         await rt.vault.store(user_id, target_kind, raw, {"method": "pair", "derived": False})
+        saved_kinds = [target_kind]
+
+        # Automatically populate companion slot (e.g. Demo when Real is paired) if not already active
+        existing_comp = await rt.repo.get_credential(user_id, companion_kind)
+        if (existing_comp is None or existing_comp.status != "active") and companion_raw:
+            try:
+                await rt.vault.store(user_id, companion_kind, companion_raw, {"method": "pair", "derived": True})
+                saved_kinds.append(companion_kind)
+            except Exception as comp_err:
+                log.warning("could not store derived companion session %s: %s", companion_kind, comp_err)
+
         raw = ""
         await rt.repo.save_settings(user_id, await rt.repo.get_settings(user_id))
-        await rt.repo.audit(user_id, "tokens_captured", {"kinds": [target_kind], "method": "pair"})
+        await rt.repo.audit(user_id, "tokens_captured", {"kinds": sorted(saved_kinds), "method": "pair"})
         connected = None
         balance = None
         error_msg = None
         try:
-            results = await rt.manager.connect_new_sessions(user_id, [target_kind])
+            results = await rt.manager.connect_new_sessions(user_id, sorted(saved_kinds))
             target_info = results.get(target_kind) or {}
             balance = target_info.get("balance")
             error_msg = target_info.get("error")

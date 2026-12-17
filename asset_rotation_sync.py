@@ -37,6 +37,8 @@ async def sync_rotations(client, scanner, subscribers) -> None:
 
 async def run_rotation_sync(client, scanner, subscribers, stop_event) -> None:
     backoff = 2.0
+    startup_grace = 30.0
+    started_at = asyncio.get_running_loop().time()
     while not stop_event.is_set():
         if client is not None:
             try:
@@ -45,7 +47,12 @@ async def run_rotation_sync(client, scanner, subscribers, stop_event) -> None:
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
-                log.warning('Chart synchronization deferred (%s: %s)', type(exc).__name__, exc)
+                elapsed = asyncio.get_running_loop().time() - started_at
+                is_unreachable = getattr(exc, "code", None) == "unreachable" or "unreachable" in str(exc).lower()
+                if elapsed < startup_grace and is_unreachable:
+                    log.info('Auto-trade API starting up; chart synchronization deferred (%s)', exc)
+                else:
+                    log.warning('Chart synchronization deferred (%s: %s)', type(exc).__name__, exc)
                 backoff = min(30.0, backoff * 2.0)
         try:
             await asyncio.wait_for(stop_event.wait(), timeout=backoff)

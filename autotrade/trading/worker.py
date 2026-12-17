@@ -910,8 +910,15 @@ class UserWorker:
                          *, pushed: bool = False, payout: int | None = None) -> None:
         async with self._execution_lock:
             if self.status == WorkerStatus.PAUSED:
-                self._note("execution_paused")
-                return
+                now = self._clock.utcnow()
+                day = utc_day_start(now)
+                paused_day = getattr(self, "_paused_day", None)
+                if paused_day is not None and day > paused_day:
+                    self._paused_day = None
+                    self.status = WorkerStatus.RUNNING
+                else:
+                    self._note("execution_paused")
+                    return
             if self._rotation_pending or s != self.settings:
                 self._note('asset_rotation_pending')
                 return
@@ -1090,6 +1097,7 @@ class UserWorker:
             self._alert_skip(d, verdict.reason)
             self.status = WorkerStatus.PAUSED if verdict.halt else WorkerStatus.RUNNING
             if verdict.halt:
+                self._paused_day = day
                 await self._daily_summary(day, s.mode, verdict.reason)
             return
         self.status = WorkerStatus.RUNNING
