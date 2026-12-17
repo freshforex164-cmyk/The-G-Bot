@@ -149,7 +149,12 @@ class PocketOptionBroker:
 
     async def payout(self, asset: str) -> int | None:
         try:
-            return await self._need().payout(asset, timeout=5.0)
+            api = self._need()
+            try:
+                val = await api.payout(asset, timeout=5.0)
+            except TypeError:
+                val = await api.payout(asset)
+            return int(val) if val is not None else None
         except Exception as exc:
             raise map_exception(exc) from None
 

@@ -40,8 +40,19 @@ async def open_pocket_option(ssid, *, config=None, timeout=30):
     if not isinstance(payload, list) or len(payload) < 2 or not isinstance(payload[1], dict):
         raise ValueError('invalid Pocket Option auth frame')
     guest = _is_guest_auth_payload(payload[1])
-    if not guest and not all(key in payload[1] for key in ('session', 'uid')):
-        raise ValueError('Pocket Option auth frame requires session and uid')
+    if not guest:
+        if 'session' not in payload[1] or not str(payload[1]['session']).strip():
+            raise ValueError('Pocket Option auth frame requires session')
+        if 'uid' not in payload[1] or payload[1]['uid'] is None:
+            payload[1]['uid'] = 0
+            ssid = '42' + json.dumps(payload, separators=(',', ':'))
+        elif isinstance(payload[1]['uid'], str):
+            try:
+                payload[1]['uid'] = int(payload[1]['uid'])
+                ssid = '42' + json.dumps(payload, separators=(',', ':'))
+            except ValueError:
+                payload[1]['uid'] = 0
+                ssid = '42' + json.dumps(payload, separators=(',', ':'))
     cfg = config or Config(terminal_logging=False, connection_initialization_timeout_secs=max(1, int(timeout)))
     api = PocketOptionAsync.__new__(PocketOptionAsync)
     api.logger = Logger()

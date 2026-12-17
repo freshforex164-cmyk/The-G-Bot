@@ -86,3 +86,13 @@ Strategy/filter changes are outside this UI-only request.
 - [ ] Refine Martingale Suitability Assessment (MSA) for recovery decisions across five structural dimensions.
 - [ ] Multi-pathway coordination across Signal Mode, Fixed Stake Auto-Trade, and Martingale Auto-Trade.
 - [ ] Comprehensive unit and integration test coverage.
+
+## Broker Connectivity, Authentication and Market Data Recovery
+- [x] Session authentication & handshake repair: non-blocking server confirmation polling and uid payload normalization.
+- [x] Correct exception classification: distinguish authentication errors from network/timeout errors.
+- [x] Direct single-symbol payout retrieval with robust catalog fallback.
+- [x] Structured connection-health reporting distinguishing all 10 required states (SESSION_MISSING through FEED_HEALTHY).
+- [x] Improved asset selection diagnostics: distinguish broker/feed/payout errors from genuine strategy incompatibility.
+- [x] Vault session preservation: transient network errors during pairing do not mark tokens expired.
+- [x] Comprehensive test suite covering all 20 required verification scenarios (tests/test_broker_connectivity_and_health.py).
+- [ ] Live VPS/Telegram/broker validation: NOT RUN (requires operator deployment).

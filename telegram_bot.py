@@ -527,7 +527,17 @@ class TelegramCommandHandler(core.TelegramCommandHandler):
             buttons.append((label, f"asset:{asset.id}"))
         rows = [buttons[i:i + 2] for i in range(0, len(buttons), 2)]
         rows.append([("Back", "menu:assets"), ("🏠 Main Menu", "menu:main")])
-        text = f"{notice}<b>{html.escape(category)}</b>" + (" — choose an asset:" if buttons else " — no available assets.")
+        text = f"{notice}<b>{html.escape(category)}</b>"
+        if not buttons:
+            broker = getattr(self.scanner, "broker", None)
+            is_conn = getattr(broker, "is_connected", False) if broker else False
+            connected = bool(is_conn() if callable(is_conn) else is_conn)
+            if not connected:
+                text += " — feed connecting (reconnecting in background).\n\n⚠️ <i>Market data is currently offline. Please wait or check broker connection.</i>"
+            else:
+                text += " — no open assets in this category right now."
+        else:
+            text += " — choose an asset:"
         if any(live.symbol in recommended and live.is_open and live.category == category
                and payouts.get(live.symbol, 1) > 0 for live in matches.values()):
             text += "\n💎 Recommended · cleaner recent patterns, not a guarantee."
@@ -925,9 +935,38 @@ class TelegramCommandHandler(core.TelegramCommandHandler):
             logger.warning("Auto-select failed (%s).", type(exc).__name__)
             found = None
         if not found:
-            await self._render_menu(chat_id, "⚠️ <b>No Eligible Asset Found</b>\n"
-                                    "No asset currently meets the SCS trend quality threshold with payout ≥80%. "
-                                    "Try again in a minute or choose an asset manually.",
+            reason = getattr(self.scanner, "last_auto_select_reason", "NO_COMPATIBLE_ASSET")
+            if reason == "AUTHENTICATION_FAILED":
+                msg = (
+                    "⚠️ <b>Broker Authentication Required</b>\n\n"
+                    "The market data session is invalid or expired. "
+                    "Please update PO_SSID or pair your account using /at_ssid or /pair."
+                )
+            elif reason in ("FEED_UNAVAILABLE", "BROKER_UNAVAILABLE"):
+                msg = (
+                    "⚠️ <b>Market Data Feed Unavailable</b>\n\n"
+                    "The broker connection is currently offline or reconnecting. "
+                    "Please wait a moment and try again."
+                )
+            elif reason == "PAYOUT_UNAVAILABLE":
+                msg = (
+                    "⚠️ <b>Payout Data Unavailable</b>\n\n"
+                    "Live payout information is currently synchronizing with the broker. "
+                    "Please try again in a few seconds."
+                )
+            elif reason == "PAYOUT_BELOW_MINIMUM":
+                msg = (
+                    "⚠️ <b>No Assets with Sufficient Payout</b>\n\n"
+                    "All currently open assets have payouts below the 80% minimum required for strategy execution. "
+                    "Try again shortly or check /at_assets."
+                )
+            else:
+                msg = (
+                    "⚠️ <b>No Eligible Asset Found</b>\n\n"
+                    "No asset currently meets the SCS trend quality threshold with payout ≥80%. "
+                    "Try again in a minute or choose an asset manually."
+                )
+            await self._render_menu(chat_id, msg,
                                     keyboard([("🔀 Choose Asset", "menu:assets")], [("🏠 Main Menu", "menu:main")]))
             return
         asset, score = found

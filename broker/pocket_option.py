@@ -29,6 +29,19 @@ T = TypeVar("T")
 BrokerCall = Callable[[PocketOptionAsync], Awaitable[T]]
 
 
+class ConnectionHealthState:
+    SESSION_MISSING = "SESSION_MISSING"
+    SESSION_INVALID = "SESSION_INVALID"
+    AUTHENTICATION_FAILED = "AUTHENTICATION_FAILED"
+    BROKER_CONNECTING = "BROKER_CONNECTING"
+    BROKER_CONNECTED = "BROKER_CONNECTED"
+    FEED_SUBSCRIPTION_FAILED = "FEED_SUBSCRIPTION_FAILED"
+    FEED_CONNECTED_NO_TICKS = "FEED_CONNECTED_NO_TICKS"
+    FEED_HEALTHY = "FEED_HEALTHY"
+    PAYOUT_UNAVAILABLE = "PAYOUT_UNAVAILABLE"
+    PAYOUT_READY = "PAYOUT_READY"
+
+
 class PocketOptionBrokerError(RuntimeError):
     """Base error for Pocket Option operations."""
 
@@ -50,24 +63,53 @@ class CandleHistoryUnavailable(PocketOptionBrokerError):
 
 
 async def _read_all_payouts(client: PocketOptionAsync) -> Any:
-    """Read every live payout; BinaryOptionsToolsV2 0.2.16+ renamed the call."""
+    """Read every live payout; handles BinaryOptionsToolsV2 payouts() and mock payout()."""
     read_all = getattr(client, "payouts", None)
     if callable(read_all):
-        return await read_all()
-    return await client.payout()
+        try:
+            res = await read_all(timeout=PAYOUTS_TIMEOUT_SECONDS)
+            if isinstance(res, dict):
+                return res
+        except TypeError:
+            res = await read_all()
+            if isinstance(res, dict):
+                return res
+        except Exception:
+            pass
+    p_fn = getattr(client, "payout", None)
+    if callable(p_fn):
+        try:
+            res = await p_fn()
+            if isinstance(res, dict):
+                return res
+        except TypeError:
+            pass
+    active = getattr(client, "active_assets", None)
+    if callable(active):
+        rows = await active()
+        if isinstance(rows, list):
+            return {
+                row["symbol"]: row["payout"]
+                for row in rows
+                if isinstance(row, dict) and "symbol" in row and "payout" in row
+            }
+    return {}
 
 
 class PocketOptionBroker:
     """Small async adapter for the documented BinaryOptionsToolsV2 API."""
 
     def __init__(self, ssid: str) -> None:
-        self.secret_name = "PO_SSID"
-        self._ssid = ssid
+        import os
+        self.secret_name = "PO_SSID" if os.getenv("PO_SSID", "").strip() else "AUTOTRADE_FEED_SSID"
+        self._ssid = (ssid or "").strip()
         self._client: PocketOptionAsync | None = None
         self._closed = False
         self._disconnected = False
         self._connection_generation = 0
         self._reconnect_lock = asyncio.Lock()
+        self._health_state = ConnectionHealthState.BROKER_CONNECTING if self._ssid else ConnectionHealthState.SESSION_MISSING
+        self._last_auth_error: str | None = None
 
     @property
     def is_connected(self) -> bool:
@@ -90,8 +132,11 @@ class PocketOptionBroker:
             await self._reconnect_with_backoff()
             return
 
-        # The library connects during construction. Terminal logging is disabled
-        # so provider diagnostics cannot accidentally expose authentication data.
+        if not self._ssid:
+            self._health_state = ConnectionHealthState.SESSION_MISSING
+            raise PocketOptionAuthenticationError(f"Missing {self.secret_name} session configuration.")
+
+        self._health_state = ConnectionHealthState.BROKER_CONNECTING
         library_config = LibraryConfig(
             terminal_logging=False,
             connection_initialization_timeout_secs=int(
@@ -101,7 +146,13 @@ class PocketOptionBroker:
         )
         try:
             client = await open_pocket_option(self._ssid, config=library_config, timeout=INITIAL_CONNECT_TIMEOUT_SECONDS)
+        except ValueError as exc:
+            self._health_state = ConnectionHealthState.SESSION_INVALID
+            raise PocketOptionAuthenticationError(
+                f"{self.secret_name} has an invalid SSID format ({exc})."
+            ) from None
         except Exception as exc:
+            self._health_state = ConnectionHealthState.AUTHENTICATION_FAILED
             raise PocketOptionAuthenticationError(
                 f"Pocket Option could not initialize the configured session "
                 f"({type(exc).__name__}). Verify {self.secret_name} contains "
@@ -109,37 +160,67 @@ class PocketOptionBroker:
             ) from None
 
         self._client = client
-        if not client.is_ssid_valid():
-            await self._shutdown_client()
-            raise PocketOptionAuthenticationError(
-                f"{self.secret_name} has an invalid SSID format. Replace it "
-                "with the complete current SSID beginning with 42[\"auth\",...]."
-            )
+
+        # Wait for session confirmation or explicit broker rejection
+        deadline = asyncio.get_running_loop().time() + min(5.0, INITIAL_CONNECT_TIMEOUT_SECONDS)
+        while asyncio.get_running_loop().time() < deadline:
+            raw_client = getattr(client, "client", None)
+            if raw_client is not None and raw_client.auth_error():
+                self._health_state = ConnectionHealthState.AUTHENTICATION_FAILED
+                self._last_auth_error = "broker rejected the session"
+                await self._shutdown_client()
+                raise PocketOptionAuthenticationError(
+                    f"Pocket Option rejected {self.secret_name}. The session is invalid or expired."
+                )
+            if client.is_ssid_valid():
+                break
+            await asyncio.sleep(0.1)
 
         try:
             await asyncio.wait_for(
                 client.wait_for_assets(timeout=INITIAL_CONNECT_TIMEOUT_SECONDS),
                 timeout=INITIAL_CONNECT_TIMEOUT_SECONDS + 2,
             )
+            raw_client = getattr(client, "client", None)
+            if raw_client is not None and raw_client.auth_error():
+                self._health_state = ConnectionHealthState.AUTHENTICATION_FAILED
+                self._last_auth_error = "broker rejected the session"
+                await self._shutdown_client()
+                raise PocketOptionAuthenticationError(
+                    f"Pocket Option rejected {self.secret_name}. The session is invalid or expired."
+                )
             if not client.is_connected():
-                raise TimeoutError("Pocket Option did not report a live connection.")
+                self._health_state = ConnectionHealthState.BROKER_CONNECTING
+                raise PocketOptionConnectionError("Pocket Option did not report a live connection.")
         except asyncio.CancelledError:
             await self._shutdown_client()
             raise
         except PocketOptionAuthenticationError:
             await self._shutdown_client()
             raise
-        except Exception as exc:
+        except (TimeoutError, ConnectionError, OSError) as exc:
+            self._health_state = ConnectionHealthState.BROKER_CONNECTING
             await self._shutdown_client()
-            raise PocketOptionAuthenticationError(
-                f"Pocket Option did not accept or finish connecting the "
-                f"configured session ({type(exc).__name__}). "
-                f"{self.secret_name} may be invalid or expired; copy a fresh "
-                "full session. "
-                "If it is current, check the network and Pocket Option service."
+            raise PocketOptionConnectionError(
+                f"Pocket Option connection timed out while waiting for market assets ({type(exc).__name__})."
+            ) from None
+        except Exception as exc:
+            raw_client = getattr(client, "client", None)
+            if raw_client is not None and raw_client.auth_error():
+                self._health_state = ConnectionHealthState.AUTHENTICATION_FAILED
+                self._last_auth_error = "broker rejected the session"
+                await self._shutdown_client()
+                raise PocketOptionAuthenticationError(
+                    f"Pocket Option rejected {self.secret_name} ({type(exc).__name__})."
+                ) from None
+            self._health_state = ConnectionHealthState.BROKER_CONNECTING
+            await self._shutdown_client()
+            raise PocketOptionConnectionError(
+                f"Pocket Option could not finish connecting ({type(exc).__name__})."
             ) from None
 
         self._disconnected = False
+        self._health_state = ConnectionHealthState.BROKER_CONNECTED
         logger.info("Connected to Pocket Option market data.")
 
     def _require_client(self) -> PocketOptionAsync:
@@ -151,18 +232,11 @@ class PocketOptionBroker:
     def is_demo_account(self) -> bool:
         """Return the provider's account-type flag for information only."""
         client = self._require_client()
-        if not client.is_ssid_valid():
-            raise PocketOptionAuthenticationError(
-                f"{self.secret_name} has an invalid SSID format. Replace it "
-                "with the complete current SSID."
-            )
         try:
             return bool(client.is_demo())
-        except Exception as exc:
-            raise PocketOptionAuthenticationError(
-                "Pocket Option could not read the account-type flag "
-                f"({type(exc).__name__})."
-            ) from None
+        except Exception:
+            from config import account_type
+            return account_type(self._ssid) == "DEMO" 
 
     async def _mark_disconnected(
         self, reason: str, error: BaseException | None = None
@@ -295,15 +369,52 @@ class PocketOptionBroker:
 
     async def payout(self, symbol: str) -> float | None:
         """Read one symbol's payout from the live feed now; None when unknown."""
+        async def _read_one(client: PocketOptionAsync) -> Any:
+            fn = getattr(client, "payout", None)
+            if callable(fn):
+                try:
+                    res = await fn(symbol, timeout=5.0)
+                    if isinstance(res, (int, float)) and not isinstance(res, bool):
+                        return float(res)
+                    if isinstance(res, dict) and symbol in res:
+                        return float(res[symbol])
+                except TypeError:
+                    try:
+                        res = await fn(symbol)
+                        if isinstance(res, (int, float)) and not isinstance(res, bool):
+                            return float(res)
+                        if isinstance(res, dict) and symbol in res:
+                            return float(res[symbol])
+                    except TypeError:
+                        pass
+            payouts_fn = getattr(client, "payouts", None)
+            if callable(payouts_fn):
+                try:
+                    all_p = await payouts_fn([symbol], timeout=5.0)
+                except TypeError:
+                    all_p = await payouts_fn([symbol])
+                if isinstance(all_p, dict) and symbol in all_p:
+                    return float(all_p[symbol])
+            return None
+
+        try:
+            val = await asyncio.wait_for(
+                self._request(f"read payout for {symbol}", _read_one),
+                timeout=5.0,
+            )
+            if val is not None and isinstance(val, (int, float)) and not isinstance(val, bool) and 0 < float(val) <= 100:
+                return float(val)
+        except Exception as exc:
+            logger.debug("Single-symbol payout read failed for %s (%s); trying catalog.", symbol, type(exc).__name__)
+
         try:
             payouts = await self.payouts()
+            value = payouts.get(symbol)
+            if value is not None and isinstance(value, (int, float)) and not isinstance(value, bool) and 0 < float(value) <= 100:
+                return float(value)
         except Exception as exc:
-            logger.warning("Payout read failed (%s).", type(exc).__name__)
-            return None
-        value = payouts.get(symbol)
-        if value is None or not 0 < value <= 100:
-            return None
-        return float(value)
+            logger.warning("Payout read failed for %s (%s).", symbol, type(exc).__name__)
+        return None
 
     async def active_assets(self) -> list[dict[str, Any]]:
         """Read provider asset names and open flags without printing metadata."""

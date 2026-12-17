@@ -80,6 +80,7 @@ class SignalScanner:
         self._last_any_tick_at: float | None = None
         self._receiving_pairs: set[str] = set()
         self.last_signal_latency_ms: float | None = None
+        self.last_auto_select_reason: str = "INITIALIZING" 
 
     @property
     def last_tick_age_seconds(self) -> float | None:
@@ -108,6 +109,74 @@ class SignalScanner:
 
     def resume(self) -> None:
         self._paused = False
+
+    def connection_health(self) -> str:
+        """Structured connection-health state matching Section 9 requirements:
+        SESSION_MISSING, SESSION_INVALID, AUTHENTICATION_FAILED, BROKER_CONNECTING,
+        BROKER_CONNECTED, FEED_SUBSCRIPTION_FAILED, FEED_CONNECTED_NO_TICKS,
+        FEED_HEALTHY, PAYOUT_UNAVAILABLE, PAYOUT_READY.
+        """
+        import os
+        import json
+        from broker.pocket_option import ConnectionHealthState
+
+        raw_ssid = (os.getenv("PO_SSID", "").strip() or os.getenv("AUTOTRADE_FEED_SSID", "").strip())
+        if not raw_ssid:
+            return ConnectionHealthState.SESSION_MISSING
+        if not raw_ssid.startswith('42["auth",'):
+            return ConnectionHealthState.SESSION_INVALID
+        try:
+            payload = json.loads(raw_ssid[2:])
+            if not isinstance(payload, list) or len(payload) < 2 or payload[0] != "auth" or not isinstance(payload[1], dict):
+                return ConnectionHealthState.SESSION_INVALID
+            if not payload[1].get("session"):
+                return ConnectionHealthState.SESSION_INVALID
+        except Exception:
+            return ConnectionHealthState.SESSION_INVALID
+
+        broker = getattr(self, "broker", None)
+        if broker is None:
+            return ConnectionHealthState.BROKER_CONNECTING
+
+        if getattr(broker, "_health_state", None) == ConnectionHealthState.AUTHENTICATION_FAILED or getattr(broker, "_last_auth_error", None):
+            return ConnectionHealthState.AUTHENTICATION_FAILED
+
+        is_conn = getattr(broker, "is_connected", False)
+        is_connected = bool(is_conn() if callable(is_conn) else is_conn)
+        if not is_connected:
+            return ConnectionHealthState.BROKER_CONNECTING
+
+        if not self.pairs:
+            desired = self._selected_symbols() if hasattr(self, "_selected_symbols") else set()
+            if desired:
+                return ConnectionHealthState.FEED_SUBSCRIPTION_FAILED
+            return ConnectionHealthState.BROKER_CONNECTED
+
+        age = self.last_tick_age_seconds
+        if age is None or age > config.WATCHDOG_TICK_MAX_AGE_SECONDS:
+            return ConnectionHealthState.FEED_CONNECTED_NO_TICKS
+
+        payouts = getattr(self, "_last_payouts", {})
+        if not payouts or not any(v > 0 for v in payouts.values()):
+            return ConnectionHealthState.PAYOUT_UNAVAILABLE
+
+        return ConnectionHealthState.FEED_HEALTHY
+
+    def detailed_health(self) -> dict[str, object]:
+        state = self.connection_health()
+        broker = getattr(self, "broker", None)
+        is_conn = getattr(broker, "is_connected", False) if broker else False
+        payouts = getattr(self, "_last_payouts", {})
+        has_payouts = bool(payouts and any(v > 0 for v in payouts.values()))
+        return {
+            "connection_health": state,
+            "payout_status": "PAYOUT_READY" if has_payouts else "PAYOUT_UNAVAILABLE",
+            "is_connected": bool(is_conn() if callable(is_conn) else is_conn),
+            "pairs_scanning": len(self.pairs),
+            "receiving_tick_assets": len(self._receiving_pairs),
+            "last_tick_age_seconds": self.last_tick_age_seconds,
+            "account_type": config.account_type(),
+        }
 
     def stream_health_line(self) -> str:
         receiving = len(self._receiving_pairs)
@@ -352,11 +421,25 @@ class SignalScanner:
         """Score open assets with payout >= 80% on their last ~20 closed 1-minute candles and select
         the best one for this chat. Returns (MarketAsset, AssetScore) or None."""
         from data.asset_selector import AssetScore, best_asset, score_candles
+        broker = getattr(self, "broker", None)
+        if broker is not None and (getattr(broker, "_health_state", None) == "AUTHENTICATION_FAILED" or getattr(broker, "_last_auth_error", None)):
+            self.last_auto_select_reason = "AUTHENTICATION_FAILED"
+            return None
+
+        if broker is not None and hasattr(broker, "is_connected"):
+            is_conn = getattr(broker, "is_connected")
+            is_connected = bool(is_conn() if callable(is_conn) else is_conn)
+            if not is_connected:
+                self.last_auto_select_reason = "FEED_UNAVAILABLE"
+                return None
+
         try:
             await self.refresh_asset_matches()
         except Exception as exc:
             logger.warning("Auto-select refresh failed (%s).", type(exc).__name__)
+            self.last_auto_select_reason = "FEED_UNAVAILABLE"
             return None
+
         # If feed just booted and payouts haven't arrived yet, wait briefly and retry once
         if not any((a.payout or 0) > 0 for a in self.asset_matches.values()) and getattr(self.broker, "is_connected", False):
             await asyncio.sleep(1.0)
@@ -364,10 +447,29 @@ class SignalScanner:
                 await self.refresh_asset_matches()
             except Exception:
                 pass
+
+        if not self.asset_matches:
+            self.last_auto_select_reason = "FEED_UNAVAILABLE"
+            return None
+
+        open_assets = [a for a in self.asset_matches.values() if a.is_open]
+        if not open_assets:
+            self.last_auto_select_reason = "NO_OPEN_ASSETS"
+            return None
+
+        payout_assets = [a for a in open_assets if (a.payout or 0) > 0]
+        if not payout_assets:
+            self.last_auto_select_reason = "PAYOUT_UNAVAILABLE"
+            return None
+
+        eligible_payout_assets = [a for a in open_assets if 80 <= (a.payout or 0) <= 100]
+        if not eligible_payout_assets:
+            self.last_auto_select_reason = "PAYOUT_BELOW_MINIMUM"
+            return None
+
         exclude = set(exclude_ids) if (exclude_ids := getattr(self, "auto_select_cooldown", None)) else set()
         pool = sorted(
-            (a for a in self.asset_matches.values()
-             if a.is_open and 80 <= (a.payout or 0) <= 100 and a.catalog_id not in exclude),
+            (a for a in eligible_payout_assets if a.catalog_id not in exclude),
             key=lambda a: -(a.payout or 0))
         if max_candidates is not None:
             pool = pool[:max_candidates]
@@ -392,9 +494,14 @@ class SignalScanner:
         scores = [s for s in await asyncio.gather(*(one(a) for a in pool)) if s]
         pick = best_asset(scores)
         if pick is None:
+            self.last_auto_select_reason = "NO_COMPATIBLE_ASSET"
             return None
         asset = await self.select_asset(chat_id, pick.asset_id)
-        return (asset, pick) if asset else None
+        if asset:
+            self.last_auto_select_reason = "SUCCESS"
+            return (asset, pick)
+        self.last_auto_select_reason = "FEED_UNAVAILABLE"
+        return None
 
     async def select_asset(self, chat_id: int, asset_id: str) -> MarketAsset | None:
         """Subscribe the chosen symbol and wait for a fresh tick (2 x 10 s)."""

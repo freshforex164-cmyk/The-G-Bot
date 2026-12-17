@@ -660,6 +660,9 @@ def create_app(rt: Runtime, auth: Callable[..., Principal] | None = None, *,
             )
         from ..auth.ssid import parse_ssid
         body_dict = parse_ssid(raw) if raw else None
+        if body_dict is not None and "uid" not in body_dict:
+            body_dict["uid"] = 0
+            raw = "42" + json.dumps(["auth", body_dict], separators=(",", ":"))
         broker_uid = str(body_dict.get("uid")) if body_dict and body_dict.get("uid") not in (None, 0, "0") else None
         await rt.vault.store(user_id, target_kind, raw, {"method": "pair", "derived": False})
         raw = ""
@@ -689,7 +692,8 @@ def create_app(rt: Runtime, auth: Callable[..., Principal] | None = None, *,
                 except Exception as ref_exc:
                     log.error("Referral connection qualification error: %s", ref_exc)
         else:
-            await rt.vault.mark_expired(user_id, target_kind, error_msg or "unverified")
+            if error_msg in ("session_expired", "session_unreadable"):
+                await rt.vault.mark_expired(user_id, target_kind, error_msg)
             await rt.repo.audit(user_id, "session_verification_failed", {"kind": target_kind, "error": error_msg})
         return {"ok": True, "stored": target_kind, "connected": connected, "balance": balance, "error": error_msg}
 
@@ -713,6 +717,9 @@ def create_app(rt: Runtime, auth: Callable[..., Principal] | None = None, *,
                                       "message": f"That session is for a {detected.title()} account, but {body.kind.title()} was selected. Switch to {detected.title()} and try again."})
         from ..auth.ssid import parse_ssid
         body_dict = parse_ssid(raw) if raw else None
+        if body_dict is not None and "uid" not in body_dict:
+            body_dict["uid"] = 0
+            raw = "42" + json.dumps(["auth", body_dict], separators=(",", ":"))
         broker_uid = str(body_dict.get("uid")) if body_dict and body_dict.get("uid") not in (None, 0, "0") else None
         await rt.vault.store(p.user_id, body.kind, raw, {"method": "manual", "derived": False})
         raw = ""

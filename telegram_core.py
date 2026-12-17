@@ -1226,8 +1226,14 @@ class TelegramCommandHandler:
         pairs = len(getattr(self.scanner, "pairs", {})) if self.scanner else 0
         store = getattr(self.subscribers, "count", None)
         subscriber_count = store() if callable(store) else 0
+        health_state = (
+            self.scanner.connection_health()
+            if hasattr(self.scanner, "connection_health")
+            else ("connected" if connected else "disconnected")
+        )
         return {
             "feed_status": "connected" if connected else "disconnected",
+            "connection_health": health_state,
             "last_tick_age_seconds": age,
             "selected_assets_streaming": pairs,
             "subscriber_count": subscriber_count,
@@ -1269,9 +1275,10 @@ class TelegramCommandHandler:
             last_signal_time = parsed_time.strftime("%Y-%m-%d %H:%M:%S %Z")
         else:
             last_signal_time = "n/a"
+        health_label = metrics.get("connection_health", "n/a")
         return (
-            f"Feed: {metrics['feed_status']}\n"
-            f"SSID: {'configured' if os.environ.get('PO_SSID', '').strip() else 'missing'}\n"
+            f"Feed: {metrics['feed_status']} ({health_label})\n"
+            f"SSID: {'configured' if os.environ.get('PO_SSID', '').strip() or os.environ.get('AUTOTRADE_FEED_SSID', '').strip() else 'missing'}\n"
             f"Account: {config.account_type()}\n"
             f"Last tick age: {age_text}\n"
             f"Selected assets streaming: {metrics['selected_assets_streaming']}\n"

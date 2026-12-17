@@ -95,10 +95,15 @@ def load_ssid() -> str:
             "PO_SSID is not valid auth data. Replace it with the complete current "
             "Pocket Option session."
         ) from None
-    if not isinstance(payload, list) or len(payload) < 2 or payload[0] != "auth":
+    if not isinstance(payload, list) or len(payload) < 2 or payload[0] != "auth" or not isinstance(payload[1], dict):
         raise ConfigurationError(
             "PO_SSID is not a valid Pocket Option auth session. Replace it with "
             "the complete current session."
+        )
+    body = payload[1]
+    if "session" not in body or not str(body["session"]).strip():
+        raise ConfigurationError(
+            "PO_SSID auth payload is missing required 'session' token."
         )
     return ssid
 

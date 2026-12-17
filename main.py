@@ -694,11 +694,13 @@ async def run_serve() -> None:
             state = "running"
         else:
             state = "starting"
+        health_state = getattr(scanner, "connection_health", lambda: "UNKNOWN")()
         return {
             "ok": True,
             "scanner": state,
             "feed_connected": scanner.broker.is_connected,
             "pairs_scanning": len(scanner.pairs),
+            "connection_health": health_state,
         }
 
     def admin_status() -> dict[str, object]:
