@@ -200,14 +200,41 @@ class PaymentService:
     async def verify_and_sync_transaction(self, reference: str) -> PaymentTransaction | None:
         """Verify transaction status with payment provider and fulfill tokens if newly successful."""
         tx = await self.repo.get_transaction_by_reference(reference)
-        if tx is None:
-            return None
 
         # If already fulfilled, no need to query provider
-        if tx.status == PaymentStatus.SUCCESSFUL and tx.token_fulfilled:
+        if tx is not None and tx.status == PaymentStatus.SUCCESSFUL and tx.token_fulfilled:
             return tx
 
         verification = await self.provider.verify_transaction(reference)
+
+        # Cross-process recovery: if transaction was initiated in another process or in-memory before restart,
+        # recover record from verified Paystack data so user tokens are never lost.
+        if tx is None and verification.is_successful:
+            meta_raw = verification.raw_data.get("metadata", {}) or {}
+            user_id = meta_raw.get("user_id") or ""
+            package_id = meta_raw.get("package_id") or "starter"
+            pkg = get_package_by_id(package_id)
+            token_amount = pkg.tokens if pkg else meta_raw.get("token_amount", 100)
+            if user_id:
+                tx = PaymentTransaction(
+                    id=None,
+                    reference=reference,
+                    provider=self.provider.name,
+                    user_id=user_id,
+                    package_id=package_id,
+                    amount=verification.amount,
+                    currency=verification.currency,
+                    status=PaymentStatus.PENDING,
+                    token_amount=token_amount,
+                    token_fulfilled=False,
+                    created_at=datetime.now(timezone.utc),
+                    meta={"recovered": True},
+                )
+                await self.repo.create_transaction(tx)
+
+        if tx is None:
+            return None
+
         if verification.is_successful and tx.status != PaymentStatus.SUCCESSFUL:
             await self._handle_successful_charge(reference, verification.raw_data)
             return await self.repo.get_transaction_by_reference(reference)

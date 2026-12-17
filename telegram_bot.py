@@ -1419,23 +1419,36 @@ class TelegramCommandHandler(core.TelegramCommandHandler):
                 f"• <b>Tokens:</b> {pkg.tokens:,} units\n"
                 f"• <b>Amount:</b> {currency} {amount:,.2f}\n"
                 f"• <b>Reference:</b> <code>{resp.reference}</code>\n\n"
-                "Tap <b>💳 Pay Online Now</b> to complete payment in your browser, then tap <b>🔄 Check Payment Status</b>:"
+                f"💳 <b>Checkout Link:</b>\n"
+                f"<code>{resp.checkout_url}</code>\n\n"
+                "Tap <b>💳 Pay Online Now</b> or copy the link above to pay in your browser, then tap <b>🔄 Check Payment Status</b>:"
             )
             markup = keyboard(
                 [("💳 Pay Online Now", f"url:{resp.checkout_url}")],
                 [("🔄 Check Payment Status", f"pay:check:{resp.reference}")],
                 [("🔙 Back to Packages", "menu:tokens:packages"), ("🏠 Main Menu", "menu:main")]
             )
-            await self._render_menu(chat_id, text, markup)
+            try:
+                await self._render_menu(chat_id, text, markup)
+            except core.TelegramSendError:
+                fallback_markup = keyboard(
+                    [("🔄 Check Payment Status", f"pay:check:{resp.reference}")],
+                    [("🔙 Back to Packages", "menu:tokens:packages"), ("🏠 Main Menu", "menu:main")]
+                )
+                await self._render_menu(chat_id, text, fallback_markup)
         except Exception as exc:
             logger.error("Checkout initialization failed for %s (%s): %s", uid_str, package_id, exc)
+            diag = str(exc)
+            if "sk_" in diag or "Bearer" in diag:
+                diag = "Payment provider configuration error"
             text = (
                 "⚠️ <b>Checkout Unavailable</b>\n\n"
-                "Could not initialize the payment checkout session at this moment. Please try again shortly or contact support."
+                "Could not initialize the payment checkout session at this moment. Please try again shortly or contact support.\n\n"
+                f"<i>Notice: {diag[:120]}</i>"
             )
             markup = keyboard(
-                [("🔄 Try Again", f"pkg:{package_id}"), ("🔙 Back to Packages", "menu:tokens:packages")],
-                [("🏠 Main Menu", "menu:main")]
+                [("🔄 Try Again", f"pkg:{package_id}"), ("💬 Contact Support", f"url:{SUPPORT_TELEGRAM_URL}")],
+                [("🔙 Back to Packages", "menu:tokens:packages"), ("🏠 Main Menu", "menu:main")]
             )
             await self._render_menu(chat_id, text, markup)
 
@@ -1460,7 +1473,7 @@ class TelegramCommandHandler(core.TelegramCommandHandler):
                     "Your tokens are active immediately. You may now start Real Auto-Trade sequences."
                 )
                 markup = keyboard(
-                    [("💰 Check Balance", "menu:tokens"), ("📈 Start Auto-Trade", "menu:autotrade")],
+                    [("📈 Go to Trading", "menu:trading"), ("💎 Wallet", "menu:wallet")],
                     [("🏠 Main Menu", "menu:main")]
                 )
                 await self._render_menu(chat_id, text, markup)

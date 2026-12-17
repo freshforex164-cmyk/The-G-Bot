@@ -52,14 +52,24 @@ class PaystackPaymentProvider(PaymentProvider):
             raise ProviderUnavailableError("Paystack secret key is not configured")
 
         reference = f"gbot_ps_{uuid.uuid4().hex[:16]}_{int(self._clock())}"
-        email = req.email or f"tg_{req.user_id.replace(':', '_')}@gbot.local"
-        amount_kobo = int(round(req.amount * 100))
+
+        # Clean customer email: Paystack strictly validates RFC 5322 TLDs and rejects .local
+        domain = getattr(self.config, "default_email_domain", "gbot.app") or "gbot.app"
+        clean_uid = req.user_id.removeprefix("tg:").replace(":", "_")
+        if req.email and "@" in req.email and "." in req.email.split("@")[-1]:
+            email = req.email.strip()
+        else:
+            email = f"user_{clean_uid}@{domain}"
+
+        amount_subunit = int(round(req.amount * 100))
+        if amount_subunit <= 0:
+            raise ValueError(f"Invalid transaction amount: {req.amount}")
 
         callback_url = req.callback_url or self.config.get_effective_callback_url()
 
         payload: dict[str, Any] = {
             "email": email,
-            "amount": amount_kobo,
+            "amount": amount_subunit,
             "reference": reference,
             "currency": req.currency,
             "metadata": {
@@ -72,8 +82,17 @@ class PaystackPaymentProvider(PaymentProvider):
                 **req.metadata,
             },
         }
-        if callback_url:
-            payload["callback_url"] = callback_url
+
+        # Only pass callback_url if valid HTTP/HTTPS and not local in live mode
+        if callback_url and callback_url.startswith(("http://", "https://")):
+            is_live = "live" in self.config.paystack_secret_key.lower()
+            if is_live and any(h in callback_url.lower() for h in ("localhost", "127.0.0.1")):
+                logger.warning(
+                    "Omitted localhost callback_url (%s) from live Paystack payload; dashboard default will be used",
+                    callback_url,
+                )
+            else:
+                payload["callback_url"] = callback_url
 
         headers = {
             "Authorization": f"Bearer {self.config.paystack_secret_key}",
@@ -84,15 +103,25 @@ class PaystackPaymentProvider(PaymentProvider):
         client = await self._client()
         try:
             resp = await client.post(f"{self.BASE_URL}/transaction/initialize", json=payload, headers=headers)
-            if resp.status_code >= 400:
-                logger.error("Paystack checkout creation failed: %s %s", resp.status_code, resp.text)
-                raise ProviderUnavailableError(f"Paystack error ({resp.status_code}): {resp.text}")
+            try:
+                body = resp.json()
+            except Exception:
+                body = {}
 
-            data = resp.json().get("data", {})
+            paystack_status = body.get("status")
+            paystack_msg = body.get("message") or resp.text
+
+            if resp.status_code >= 400 or paystack_status is False:
+                # Sanitize error message to prevent secret leaking
+                sanitized_msg = str(paystack_msg).replace(self.config.paystack_secret_key, "[REDACTED]")
+                logger.error("Paystack checkout creation failed (%s): %s", resp.status_code, sanitized_msg)
+                raise ProviderUnavailableError(f"Paystack error ({resp.status_code}): {sanitized_msg}")
+
+            data = body.get("data", {})
             auth_url = data.get("authorization_url", "")
             access_code = data.get("access_code")
             if not auth_url:
-                raise ProviderUnavailableError("Paystack did not return an authorization URL")
+                raise ProviderUnavailableError(f"Paystack did not return an authorization URL: {paystack_msg}")
 
             return CheckoutResponse(
                 checkout_url=auth_url,
@@ -101,6 +130,9 @@ class PaystackPaymentProvider(PaymentProvider):
                 provider="paystack",
                 metadata={"email": email, "amount": req.amount, "currency": req.currency},
             )
+        except (httpx.TimeoutException, httpx.ConnectError, httpx.RequestError) as net_exc:
+            logger.error("Paystack connection error during checkout: %s", net_exc)
+            raise ProviderUnavailableError(f"Paystack connection error: {type(net_exc).__name__}") from net_exc
         finally:
             if self._http_client is None:
                 await client.aclose()
@@ -153,13 +185,15 @@ class PaystackPaymentProvider(PaymentProvider):
                 provider="paystack",
                 raw_data=data,
             )
+        except (httpx.TimeoutException, httpx.ConnectError, httpx.RequestError) as net_exc:
+            logger.error("Paystack connection error during verification: %s", net_exc)
+            raise ProviderUnavailableError(f"Paystack connection error: {type(net_exc).__name__}") from net_exc
         finally:
             if self._http_client is None:
                 await client.aclose()
 
     def verify_webhook_signature(self, raw_body: bytes, headers: dict[str, str]) -> dict[str, Any]:
         """Verify webhook signature supporting both modern Paystack-Signature and legacy X-Paystack-Signature."""
-        # Find signature header case-insensitively
         norm_headers = {k.lower(): v for k, v in headers.items()}
         sig_header = (
             norm_headers.get("paystack-signature")
@@ -174,34 +208,27 @@ class PaystackPaymentProvider(PaymentProvider):
         if not secret:
             raise ProviderUnavailableError("No Paystack signing secret configured to verify webhooks")
 
-        # Handle modern timestamped signature format: t=<timestamp>,v1=<sig> (supports multiple v1 and key id)
-        # as well as legacy simple hex digest (X-Paystack-Signature)
         is_valid = False
         if "t=" in sig_header and ("v1=" in sig_header or "signature=" in sig_header):
             items = [item.strip().split("=", 1) for item in sig_header.split(",") if "=" in item]
             ts_str = next((val for k, val in items if k == "t"), "")
             target_sigs = [val for k, val in items if k in ("v1", "signature")]
-            key_id = next((val for k, val in items if k == "id"), None)
             if ts_str and target_sigs:
                 try:
                     ts = float(ts_str)
                     now = self._clock()
-                    # 300 second (5 min) tolerance window against replay
                     if abs(now - ts) > 300:
                         raise InvalidWebhookSignatureError(f"Webhook timestamp expired or skewed (diff: {now - ts:.1f}s)")
                 except ValueError:
                     raise InvalidWebhookSignatureError("Invalid webhook timestamp format")
 
-                # Verify HMAC-SHA512 over f"{ts_str}.".encode("utf-8") + raw_body
                 signed_payload = f"{ts_str}.".encode("utf-8") + raw_body
                 expected_sig = hmac.new(secret.encode("utf-8"), signed_payload, hashlib.sha512).hexdigest()
                 is_valid = any(hmac.compare_digest(expected_sig, target) for target in target_sigs)
                 if not is_valid:
-                    # Fallback check against raw payload without timestamp prefix
                     raw_expected = hmac.new(secret.encode("utf-8"), raw_body, hashlib.sha512).hexdigest()
                     is_valid = any(hmac.compare_digest(raw_expected, target) for target in target_sigs)
         else:
-            # Standard Paystack HMAC-SHA512 of raw request body
             expected_sig = hmac.new(secret.encode("utf-8"), raw_body, hashlib.sha512).hexdigest()
             is_valid = hmac.compare_digest(expected_sig, sig_header)
 

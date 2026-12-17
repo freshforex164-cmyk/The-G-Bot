@@ -127,37 +127,86 @@ class PostgresPaymentRepository(PaymentRepository):
     def __init__(self, pool: Any) -> None:
         self.pool = pool
 
+    async def ensure_schema(self) -> None:
+        try:
+            async with self.pool.connection() as conn:
+                await conn.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS payment_transactions (
+                        id SERIAL PRIMARY KEY,
+                        reference TEXT UNIQUE NOT NULL,
+                        provider TEXT NOT NULL,
+                        user_id TEXT NOT NULL,
+                        package_id TEXT NOT NULL,
+                        amount NUMERIC(12, 2) NOT NULL,
+                        currency TEXT NOT NULL,
+                        status TEXT NOT NULL,
+                        token_amount INTEGER NOT NULL DEFAULT 0,
+                        token_fulfilled BOOLEAN NOT NULL DEFAULT FALSE,
+                        checkout_url TEXT NOT NULL DEFAULT '',
+                        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                        verified_at TIMESTAMPTZ,
+                        fulfilled_at TIMESTAMPTZ,
+                        meta JSONB NOT NULL DEFAULT '{}'::jsonb
+                    );
+                    CREATE INDEX IF NOT EXISTS payment_transactions_user ON payment_transactions (user_id, created_at DESC);
+                    CREATE INDEX IF NOT EXISTS payment_transactions_status ON payment_transactions (status);
+
+                    CREATE TABLE IF NOT EXISTS payment_webhook_events (
+                        id SERIAL PRIMARY KEY,
+                        event_id TEXT UNIQUE NOT NULL,
+                        provider TEXT NOT NULL,
+                        event_type TEXT NOT NULL,
+                        reference TEXT NOT NULL,
+                        raw_payload JSONB NOT NULL DEFAULT '{}'::jsonb,
+                        processed BOOLEAN NOT NULL DEFAULT FALSE,
+                        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+                    );
+                    """
+                )
+        except Exception as exc:
+            import logging
+            logging.getLogger("gbot.payments.repo").warning("Payment schema ensure warning: %s", exc)
+
     async def create_transaction(self, tx: PaymentTransaction) -> PaymentTransaction:
         import json
-        async with self.pool.connection() as conn:
-            row = await conn.execute(
-                """
-                INSERT INTO payment_transactions (
-                    reference, provider, user_id, package_id, amount, currency,
-                    status, token_amount, token_fulfilled, checkout_url, created_at, meta
-                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
-                RETURNING id, created_at
-                """,
-                (
-                    tx.reference,
-                    tx.provider,
-                    tx.user_id,
-                    tx.package_id,
-                    tx.amount,
-                    tx.currency,
-                    tx.status,
-                    tx.token_amount,
-                    tx.token_fulfilled,
-                    tx.checkout_url,
-                    tx.created_at,
-                    json.dumps(tx.meta),
-                ),
-            )
-            res = await row.fetchone()
-            if res:
-                tx.id = res[0]
-                tx.created_at = res[1]
-            return tx
+        for attempt in range(2):
+            try:
+                async with self.pool.connection() as conn:
+                    row = await conn.execute(
+                        """
+                        INSERT INTO payment_transactions (
+                            reference, provider, user_id, package_id, amount, currency,
+                            status, token_amount, token_fulfilled, checkout_url, created_at, meta
+                        ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                        RETURNING id, created_at
+                        """,
+                        (
+                            tx.reference,
+                            tx.provider,
+                            tx.user_id,
+                            tx.package_id,
+                            tx.amount,
+                            tx.currency,
+                            tx.status,
+                            tx.token_amount,
+                            tx.token_fulfilled,
+                            tx.checkout_url,
+                            tx.created_at,
+                            json.dumps(tx.meta),
+                        ),
+                    )
+                    res = await row.fetchone()
+                    if res:
+                        tx.id = res[0]
+                        tx.created_at = res[1]
+                    return tx
+            except Exception as exc:
+                if attempt == 0 and "payment_transactions" in str(exc).lower():
+                    await self.ensure_schema()
+                    continue
+                raise
+        return tx
 
     async def get_transaction_by_reference(self, reference: str) -> PaymentTransaction | None:
         async with self.pool.connection() as conn:
