@@ -5,10 +5,10 @@ import logging
 log = logging.getLogger('gbot.rotation')
 
 
-async def sync_rotations(client, scanner, subscribers) -> None:
+async def sync_rotations(client, scanner, subscribers) -> int:
     changes = await client.rotations()
     if not changes:
-        return
+        return 0
     matches = await scanner.refresh_asset_matches()
     for uid, change in changes.items():
         try:
@@ -33,17 +33,20 @@ async def sync_rotations(client, scanner, subscribers) -> None:
                     await client.acknowledge_rotation(uid, new)
         except Exception as exc:
             log.warning('Chart synchronization deferred for subscriber %s (%s: %s)', uid, type(exc).__name__, exc)
+    return len(changes)
 
 
 async def run_rotation_sync(client, scanner, subscribers, stop_event) -> None:
-    backoff = 2.0
+    backoff = 10.0
     startup_grace = 30.0
     started_at = asyncio.get_running_loop().time()
     while not stop_event.is_set():
         if client is not None:
             try:
-                await asyncio.wait_for(sync_rotations(client, scanner, subscribers), timeout=30)
-                backoff = 2.0
+                processed = await asyncio.wait_for(sync_rotations(client, scanner, subscribers), timeout=30)
+                # When idle (no rotations pending), poll at a relaxed interval (10s) to reduce VPS load.
+                # When a rotation was processed, poll quickly (2s) to verify subsequent state.
+                backoff = 2.0 if processed else 10.0
             except asyncio.CancelledError:
                 raise
             except Exception as exc:

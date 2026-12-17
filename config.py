@@ -122,3 +122,11 @@ def account_type(ssid: str | None = None) -> str:
 
 
 PAYOUT_DISCLAIMER = "Payouts may vary."
+
+
+def load_ssid_safe() -> str | None:
+    """Load PO_SSID or AUTOTRADE_FEED_SSID without raising ConfigurationError."""
+    try:
+        return load_ssid()
+    except ConfigurationError:
+        return None

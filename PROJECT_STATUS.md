@@ -245,3 +245,25 @@
   - Telegram setup screen truthfully distinguishes pairing stored from verified live broker balance.
 - **Automated Verification**:
   - 17 regression tests in `tests/test_stage5_connection_recovery.py`. Full suite: 1,082 passed, 4 skipped, 46 subtests passed, 0 failures.
+
+## Stage 5 — Critical Incident Recovery: Telegram Crash Root Cause & Broker Isolation (2026-12-17)
+- **Verified Telegram Exit Status 1 Root Causes (`main.py`, `telegram_core.py`, `admin_http.py`)**:
+  - `service_tasks` coupling: `scan_task` and `rotation_task` were bundled into `asyncio.wait(service_tasks, return_when=FIRST_COMPLETED)`. Any transient scanner feed disconnect or clean worker return triggered an immediate shutdown of `poll_task`, killing Telegram polling and triggering systemd restart counter 93.
+  - Startup `config.load_ssid()` crash: `SignalScanner(PocketOptionBroker(config.load_ssid()))` was called unprotected at line 662. If `PO_SSID` was missing, malformed, or invalid, `ConfigurationError` aborted the entire process before Telegram long polling could start.
+  - Error masking: Outermost exception handlers in `main()` logged only `type(exc).__name__` (e.g. `GBot stopped unexpectedly (OSError).`), suppressing tracebacks and hiding underlying causes.
+  - Port 5000 contention: `AdminHttpServer.start()` called `asyncio.start_server` without `reuse_address=True`, causing `OSError: [Errno 98] Address already in use` when restarting while the previous socket was in TIME_WAIT.
+  - Update handler loop stall: `TelegramPollingService.poll_once` only caught `TelegramSendError`; any unhandled exception in `handle_update` escaped, backed off for up to 30s without advancing `offset`, poisoning the queue and freezing command response.
+  - Blocking command calls: `_show_category` in `telegram_bot.py` called `refresh_asset_matches` unconditionally; when the broker was disconnected, this blocked on 20s-60s reconnect backoff, making Telegram commands sluggish or unresponsive.
+  - Excessive rotation polling: `asset_rotation_sync.py` polled `/trading/rotations` every 2.0s continuously even when idle, generating thousands of HTTP requests per hour on the 1GB VPS.
+- **Implemented Incident Repairs**:
+  - **Decoupled Background Tasks (`main.py`)**: `service_tasks` now monitors only primary foreground services (`poll_task` and `http_task`). Background scanner (`scan_forever`) and rotation sync run as supervised loops that log warnings with backoff and never terminate Telegram polling.
+  - **Resilient Startup (`main.py`, `config.py`)**: Added `config.load_ssid_safe()`; missing or malformed `PO_SSID` logs a warning and allows Telegram commands to start and operate normally.
+  - **Traceback Logging (`main.py`)**: `main()` uses `logger.exception()` on fatal exits to preserve complete Python tracebacks.
+  - **Poller Error Recovery (`telegram_core.py`)**: `poll_once` catches general exceptions, logs tracebacks, and advances `offset`. `run()` retries HTTP 409 conflicts up to 5 times with backoff instead of immediate termination.
+  - **Non-blocking Menus (`telegram_bot.py`)**: `_show_category` checks broker connectivity first; when offline, it uses cached matches instantly without blocking.
+  - **Polling Rate Reduction (`asset_rotation_sync.py`, `autotrade_client.py`)**: `run_rotation_sync` relaxes polling interval to 10s when idle (no pending rotations) and polls at 2s only when rotations are active. `AutotradeClient.rotations()` deduplicates calls with a 3s cache.
+  - **Socket Reuse & Fallback (`admin_http.py`, `main.py`)**: `AdminHttpServer` binds with `reuse_address=True` and retries on address-in-use contention without crashing Telegram polling.
+  - **Credential Sanitization (`broker/pocket_option.py`)**: Added `sanitize_log_message` stripping auth frames, session tokens, and cookies from logs and exception strings. `PocketOptionBrokerError` preserves underlying `__cause__`.
+- **Automated Verification**:
+  - Added 13 regression tests in `tests/test_stage5_incident_recovery.py`.
+  - Full repository test suite passing: 657 passed in `tests/`, 438 passed / 4 skipped in `autotrade/tests/` (1,095 total passed, 4 skipped, 46 subtests passed, 0 failures, 0 regressions).

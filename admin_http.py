@@ -48,6 +48,7 @@ class AdminHttpServer:
             self.host,
             self.port,
             limit=16 * 1024,
+            reuse_address=True,
         )
         return self.server
 

@@ -306,6 +306,10 @@ class AutotradeClient:
         return ids
 
     async def rotations(self) -> dict[int, dict]:
+        now = time.monotonic()
+        last_at, cached = getattr(self, "_rotations_cache", (0.0, None))
+        if cached is not None and (now - last_at) < 3.0:
+            return dict(cached)
         data = await self._call("GET", "/trading/rotations", None, timeout=5, scope="service")
         result = {}
         for uid, change in (data or {}).get("users", {}).items():
@@ -314,9 +318,11 @@ class AutotradeClient:
                     result[int(uid[3:])] = change
                 except ValueError:
                     pass
+        self._rotations_cache = (now, dict(result))
         return result
 
     async def acknowledge_rotation(self, uid: int, asset: str) -> None:
+        self._rotations_cache = (0.0, None)
         await self._call("POST", "/trading/rotations/ack", None,
                          {"user_id": service_user_id(uid), "asset": asset}, scope="service", timeout=5)
 

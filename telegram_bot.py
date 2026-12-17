@@ -504,11 +504,16 @@ class TelegramCommandHandler(core.TelegramCommandHandler):
             await self._show_categories(chat_id)
             return
         refresh = getattr(self.scanner, "refresh_asset_matches", None)
+        broker = getattr(self.scanner, "broker", None)
+        is_conn = getattr(broker, "is_connected", False) if broker else False
+        connected = bool(is_conn() if callable(is_conn) else is_conn)
         try:
-            matches = await refresh() if callable(refresh) else self._asset_matches()
+            if connected and callable(refresh):
+                matches = await asyncio.wait_for(refresh(), timeout=3.0)
+            else:
+                matches = self._asset_matches()
         except Exception:
-            # A stale cached asset list is not proof that the market is open.
-            matches = {}
+            matches = self._asset_matches()
         payouts = await self._live_payouts()
         pairs = getattr(self.scanner, "pairs", {})
         cache = getattr(self.scanner, "recommendations", None)

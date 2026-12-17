@@ -30,7 +30,9 @@ BrokerCall = Callable[[PocketOptionAsync], Awaitable[T]]
 
 
 class ConnectionHealthState:
+    API_AVAILABLE = "API_AVAILABLE"
     SESSION_MISSING = "SESSION_MISSING"
+    SESSION_CONFIGURED = "SESSION_CONFIGURED"
     SESSION_INVALID = "SESSION_INVALID"
     AUTHENTICATION_FAILED = "AUTHENTICATION_FAILED"
     BROKER_CONNECTING = "BROKER_CONNECTING"
@@ -42,8 +44,40 @@ class ConnectionHealthState:
     PAYOUT_READY = "PAYOUT_READY"
 
 
+import re
+
+_SENSITIVE_PATTERNS = [
+    re.compile(r'42\["auth",\s*\{[^]]+\}\]', re.IGNORECASE),
+    re.compile(r'("session"\s*:\s*")[^"]+(")', re.IGNORECASE),
+    re.compile(r'("sessionToken"\s*:\s*")[^"]+(")', re.IGNORECASE),
+    re.compile(r'("token"\s*:\s*")[^"]+(")', re.IGNORECASE),
+    re.compile(r'(session=)[^;&\s]+', re.IGNORECASE),
+]
+
+def sanitize_log_message(text: str) -> str:
+    """Sanitize text to remove sensitive session tokens, auth frames and cookies."""
+    if not text:
+        return ""
+    result = str(text)
+    for pattern in _SENSITIVE_PATTERNS:
+        if '"session"' in pattern.pattern or '"sessionToken"' in pattern.pattern or '"token"' in pattern.pattern:
+            result = pattern.sub(r'\g<1>[REDACTED_SESSION]\g<2>', result)
+        elif 'session=' in pattern.pattern:
+            result = pattern.sub(r'\g<1>[REDACTED_SESSION]', result)
+        else:
+            result = pattern.sub('[REDACTED_AUTH_FRAME]', result)
+    return result
+
+
 class PocketOptionBrokerError(RuntimeError):
     """Base error for Pocket Option operations."""
+
+    def __init__(self, message: str, cause: BaseException | None = None) -> None:
+        safe_msg = sanitize_log_message(message)
+        super().__init__(safe_msg)
+        self.cause = cause
+        if cause is not None:
+            self.__cause__ = cause
 
 
 class PocketOptionAuthenticationError(PocketOptionBrokerError):
@@ -104,7 +138,7 @@ async def _read_all_payouts(client: PocketOptionAsync) -> Any:
 class PocketOptionBroker:
     """Small async adapter for the documented BinaryOptionsToolsV2 API."""
 
-    def __init__(self, ssid: str) -> None:
+    def __init__(self, ssid: str | None = None) -> None:
         import os
         self.secret_name = "PO_SSID" if os.getenv("PO_SSID", "").strip() else "AUTOTRADE_FEED_SSID"
         self._ssid = (ssid or "").strip()
@@ -114,8 +148,15 @@ class PocketOptionBroker:
         self._connection_generation = 0
         self._reconnect_lock = asyncio.Lock()
         self._connect_lock = asyncio.Lock()
-        self._health_state = ConnectionHealthState.BROKER_CONNECTING if self._ssid else ConnectionHealthState.SESSION_MISSING
+        self._health_state = (
+            ConnectionHealthState.BROKER_CONNECTING if self._ssid
+            else ConnectionHealthState.SESSION_MISSING
+        )
         self._last_auth_error: str | None = None
+
+    @property
+    def health_state(self) -> str:
+        return self._health_state
 
     @property
     def is_connected(self) -> bool:
@@ -189,7 +230,7 @@ class PocketOptionBroker:
             self._client = client
 
             # Wait for explicit session confirmation or rejection from broker
-            deadline = asyncio.get_running_loop().time() + min(10.0, INITIAL_CONNECT_TIMEOUT_SECONDS)
+            deadline = asyncio.get_running_loop().time() + float(INITIAL_CONNECT_TIMEOUT_SECONDS)
             confirmed = False
             while asyncio.get_running_loop().time() < deadline:
                 raw_client = getattr(client, "client", None)

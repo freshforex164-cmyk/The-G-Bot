@@ -662,8 +662,17 @@ async def run_serve() -> None:
             logger.error("Auto-trade dispatch failed (%s).", type(exc).__name__)
         queue.enqueue(signal)   # Signal Mode cards (auto-traders are skipped)
 
+    try:
+        startup_ssid = config.load_ssid()
+    except config.ConfigurationError as exc:
+        logger.warning(
+            "Pocket Option session not configured at startup (%s); Telegram commands will still function.",
+            exc,
+        )
+        startup_ssid = ""
+
     scanner = SignalScanner(
-        PocketOptionBroker(config.load_ssid()),
+        PocketOptionBroker(startup_ssid),
         subscribers,
         on_signal=record_signal,
         on_tick=outcomes.on_live_tick,
@@ -723,7 +732,24 @@ async def run_serve() -> None:
         host=os.getenv("HOST", "127.0.0.1"),
         port=port,
     )
-    await status_server.start()
+    try:
+        await status_server.start()
+    except OSError as exc:
+        logger.warning(
+            "Status server could not bind to %s:%d on initial attempt (%s); retrying in 2 seconds...",
+            os.getenv("HOST", "127.0.0.1"),
+            port,
+            exc,
+        )
+        await asyncio.sleep(2.0)
+        try:
+            await status_server.start()
+        except OSError as exc2:
+            logger.error(
+                "Status server could not bind to port %d (%s). Operating without HTTP status endpoint.",
+                port,
+                exc2,
+            )
 
     async def scan_forever() -> None:
         backoff = 1.0
@@ -737,7 +763,12 @@ async def run_serve() -> None:
                 raise
             except Exception as exc:
                 # Read-only feed recovery must never stop Telegram or replay trade orders.
-                logger.warning("Scanner feed unavailable (%s); retrying in background.", type(exc).__name__)
+                logger.warning(
+                    "Scanner feed unavailable (%s: %s); retrying in background (backoff=%.1fs).",
+                    type(exc).__name__,
+                    exc,
+                    backoff,
+                )
             finally:
                 service_state["scanner_running"] = False
             if asyncio.get_running_loop().time() - started >= 60:
@@ -749,7 +780,12 @@ async def run_serve() -> None:
             backoff = min(30.0, backoff * 2)
             if not stop_event.is_set():
                 # scanner.run() closes its broker; never reuse that closed instance.
-                scanner.broker = PocketOptionBroker(config.load_ssid())
+                try:
+                    current_ssid = config.load_ssid()
+                except Exception as exc:
+                    logger.warning("PO_SSID configuration unavailable (%s); will retry.", exc)
+                    current_ssid = ""
+                scanner.broker = PocketOptionBroker(current_ssid)
 
     async def startup_status() -> None:
         try:
@@ -851,11 +887,16 @@ async def run_serve() -> None:
     queue.start()
     scan_task = asyncio.create_task(scan_forever(), name="gbot-selected-asset-scanner")
     poll_task = asyncio.create_task(polling.run(stop_event), name="gbot-telegram-polling")
-    http_task = asyncio.create_task(status_server.serve_forever(), name="gbot-health-http")
+    http_task = asyncio.create_task(status_server.serve_forever(), name="gbot-health-http") if getattr(status_server, 'server', True) is not None else None
     status_task = asyncio.create_task(startup_status(), name="gbot-startup-status")
     rotation_task = asyncio.create_task(run_rotation_sync(autotrade, scanner, subscribers, stop_event),
                                         name="gbot-asset-rotation-sync")
-    service_tasks = (scan_task, poll_task, http_task, rotation_task)
+    # Telegram polling is the primary required service. Background scanner and rotation sync
+    # are supervised worker loops whose transient outages must never crash Telegram.
+    service_tasks = [poll_task]
+    if http_task is not None:
+        service_tasks.append(http_task)
+    all_background_tasks = (scan_task, rotation_task, status_task)
     try:
         done, _pending = await asyncio.wait(
             service_tasks, return_when=asyncio.FIRST_COMPLETED
@@ -870,10 +911,11 @@ async def run_serve() -> None:
         raise RuntimeError("A required GBot service stopped unexpectedly.")
     finally:
         stop_event.set()
-        for task in (*service_tasks, status_task):
-            if not task.done():
+        all_tasks = (*service_tasks, *all_background_tasks)
+        for task in all_tasks:
+            if task is not None and not task.done():
                 task.cancel()
-        await asyncio.gather(*service_tasks, status_task, return_exceptions=True)
+        await asyncio.gather(*(t for t in all_tasks if t is not None), return_exceptions=True)
         await status_server.close()
         await queue.close()
         outcomes.print_summary()
@@ -1012,10 +1054,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         CandleDataError,
         ValueError,
     ) as exc:
-        logger.error("%s", exc)
+        logger.error("%s", exc, exc_info=True)
         return 1
     except Exception as exc:
-        logger.error("GBot stopped unexpectedly (%s).", type(exc).__name__)
+        logger.exception("GBot stopped unexpectedly (%s: %s).", type(exc).__name__, exc)
         return 1
     return 0
 

@@ -106,3 +106,16 @@ Strategy/filter changes are outside this UI-only request.
 - [x] Truthful readiness & health reporting: distinct API availability (ok=true) from live market data streaming (market_data_ready=true, FEED_HEALTHY).
 - [x] Comprehensive 17-scenario regression test suite in tests/test_stage5_connection_recovery.py.
 - [ ] Live Oracle VPS, Telegram, and Pocket Option broker verification: NOT RUN (requires operator deployment).
+
+## Stage 5 — Critical Incident Recovery: Telegram Crash Loop & Feed Decoupling
+- [x] Identify Telegram service exit status 1 root cause: background scanner and rotation tasks bundled into FIRST_COMPLETED service_tasks, unprotected load_ssid() startup failure, and port 5000 reuse contention.
+- [x] Outermost exception logging: main() logs full Python tracebacks via logger.exception() rather than swallowing details into type names.
+- [x] Background feed decoupling: Telegram polling service decoupled from background scanner and rotation tasks; scanner outages never terminate Telegram polling.
+- [x] Resilient Telegram startup: bot starts and handles user commands even when PO_SSID is missing, invalid, or broker is unreachable.
+- [x] Non-blocking Telegram menus: category and asset navigation check broker connection and use cached catalog matches when offline, eliminating 20s-60s command freezes.
+- [x] Telegram poller hardening: poll_once catches update handler exceptions, logs traceback, and advances offset; transient HTTP 409 conflicts retry with backoff.
+- [x] Excessive API polling reduction: rotation sync relaxes from 2s tight loop to 10s when idle; AutotradeClient deduplicates rapid rotation queries.
+- [x] Address contention repair: AdminHttpServer binds with reuse_address=True and retries port binding without crashing the bot.
+- [x] Sensitive credential sanitization: sanitize_log_message strips auth frames, session tokens, and cookies from logs and exception messages; preserves __cause__.
+- [x] Regression verification: 13 new regression tests in tests/test_stage5_incident_recovery.py (1095 tests passed, 0 failures).
+- [ ] Live Oracle VPS deployment and verification: NOT RUN (requires operator deployment).

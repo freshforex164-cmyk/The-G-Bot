@@ -1559,6 +1559,12 @@ class TelegramPollingService:
                     "Telegram update handler failed (%s).",
                     exc.status_code or type(exc).__name__,
                 )
+            except Exception as exc:
+                logger.exception(
+                    "Unexpected exception in Telegram update handler (%s): %s",
+                    type(exc).__name__,
+                    exc,
+                )
             if isinstance(update_id, int):
                 self.offset = max(self.offset or update_id, update_id + 1)
             processed += 1
@@ -1575,13 +1581,29 @@ class TelegramPollingService:
                     logger.info("Telegram long polling started on this host.")
                 await self.poll_once()
                 backoff = self.min_backoff
+                self._conflict_count = 0
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
                 status = exc.status_code if isinstance(exc, TelegramSendError) else None
-                if status in (401, 403, 409):
-                    logger.error("Telegram polling cannot continue (HTTP %s); check the token and stop duplicate pollers.", status)
+                if status in (401, 403):
+                    logger.error("Telegram polling cannot continue (HTTP %s); check the token.", status)
                     raise
+                if status == 409:
+                    conflict_count = getattr(self, "_conflict_count", 0) + 1
+                    self._conflict_count = conflict_count
+                    if conflict_count <= 5:
+                        logger.warning(
+                            "Telegram polling conflict (HTTP 409, attempt %d/5); another poller may be active or draining. Backing off.",
+                            conflict_count,
+                        )
+                    else:
+                        logger.error(
+                            "Telegram polling conflict persists (HTTP 409 after 5 attempts); check for duplicate pollers.",
+                        )
+                        raise
+                else:
+                    self._conflict_count = 0
                 if isinstance(exc, (TimeoutError, asyncio.TimeoutError)) or "timeout" in str(exc).lower():
                     category = "polling_timeout"
                 elif status == 429:
