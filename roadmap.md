@@ -119,3 +119,13 @@ Strategy/filter changes are outside this UI-only request.
 - [x] Sensitive credential sanitization: sanitize_log_message strips auth frames, session tokens, and cookies from logs and exception messages; preserves __cause__.
 - [x] Regression verification: 13 new regression tests in tests/test_stage5_incident_recovery.py (1095 tests passed, 0 failures).
 - [ ] Live Oracle VPS deployment and verification: NOT RUN (requires operator deployment).
+
+### Martingale Persistent Settlement Reconciliation Checklist
+- [x] Lifecycle gap fix: Periodic reconciliation for unresolved settlements (`SETTLEMENT_UNKNOWN`) integrated into `_session()` worker loop.
+- [x] Bounded backoff: Reconciles with 5s-60s backoff without spamming broker requests.
+- [x] Idempotent settlement: `_apply_reconciled_settlement` prevents double-advancement under concurrent or repeated checks.
+- [x] Confirmed outcome processing: Confirmed win completes sequence; confirmed loss triggers existing MRVC/MSA recovery; draw preserves step.
+- [x] Protective invariants: Unknown outcome never advances or triggers recovery; asset lock preserved; 1x/2x/4x multipliers and recovery limits untouched.
+- [x] Restart & running continuity: Resumes across worker restarts and runs continuously during normal operation.
+- [x] Comprehensive test coverage: 11 tests added in `autotrade/tests/test_martingale_persistent_reconciliation.py` (1106 total tests passed, 0 failures).
+- [ ] Live Oracle VPS verification: NOT RUN (requires operator deployment).

@@ -267,3 +267,23 @@
 - **Automated Verification**:
   - Added 13 regression tests in `tests/test_stage5_incident_recovery.py`.
   - Full repository test suite passing: 657 passed in `tests/`, 438 passed / 4 skipped in `autotrade/tests/` (1,095 total passed, 4 skipped, 46 subtests passed, 0 failures, 0 regressions).
+
+### Martingale Persistent Settlement Reconciliation (Stage 2 Repair)
+
+- **Lifecycle Gap Resolved**: Previously, when `_track()` timed out or encountered an uncertain broker outcome, it marked the trade as `status="unknown", error="settlement_unresolved"`, set sequence to `MartingaleStatus.SETTLEMENT_UNKNOWN`, and popped the tracker. The running worker loop only checked `_recovery_pending` and never periodically revisited `SETTLEMENT_UNKNOWN` sequences while running, requiring a full service restart to trigger `_restore_martingale_sequence()`.
+- **Persistent Reconciliation Loop (`autotrade/trading/worker.py`)**:
+  - Integrated periodic reconciliation directly into the existing `_session()` worker loop (`_reconcile_settlement_unknown()`).
+  - Reuses `_reconcile_trade_outcome()` with the existing `BrokerClient` abstraction.
+  - Bounded retries with exponential backoff (`SETTLEMENT_RECONCILE_BASE_SECONDS = 5.0` to `SETTLEMENT_RECONCILE_MAX_SECONDS = 60.0`) to avoid excessive broker requests.
+  - Protected by `_settlement_reconcile_lock` to prevent duplicate concurrent reconciliation tasks for the same trade.
+- **Idempotent Outcome Handling (`_apply_reconciled_settlement`)**:
+  - Confirmed outcome (`win`, `loss`, `draw`) persists trade settlement timestamp, profit, and outcome.
+  - Re-checks sequence status from repository; redundant or overlapping calls cannot advance the sequence step twice.
+  - Confirmed `win`: marks `COMPLETED_SUCCESS`, resets step to 0, clears `_sequence`, releases asset lock.
+  - Confirmed `loss`: advances ladder step by 1 (if < 2), transitions to `RECOVERY_PENDING`, populates `_recovery_pending`, triggering the existing MRVC/MSA thesis validation and recovery trade placement. If step >= 2, terminates as `COMPLETED_LOSS`.
+  - Confirmed `draw`: step 0 completes break-even; step > 0 preserves step and re-enters at same stake.
+  - Unknown outcome: preserves `SETTLEMENT_UNKNOWN`, keeps asset lock intact, retries with backoff. Never interprets timeout or missing response as loss.
+- **Fixed Stake & Strategy Isolation**: Fixed Stake mode does not create Martingale sequences; price action, TSE/MSA, and asset selection rules remain untouched.
+- **Automated Verification**:
+  - Added 11 tests in `autotrade/tests/test_martingale_persistent_reconciliation.py`.
+  - Full test suite passing: 657 passed in `tests/`, 449 passed / 4 skipped in `autotrade/tests/` (1,106 passed, 4 skipped, 0 failures).
