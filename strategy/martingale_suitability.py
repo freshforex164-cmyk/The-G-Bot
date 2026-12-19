@@ -103,9 +103,52 @@ class MartingaleSuitabilityAssessor:
         now: float | None = None,
         historical_outcomes: Sequence[dict[str, Any]] | None = None,
         regime_result: MarketRegimeResult | None = None,
+        balance: float | None = None,
+        proposed_stake: float | None = None,
+        step: int | None = None,
+        payout: float | None = None,
     ) -> MSAResult:
         """Evaluate recovery suitability from closed candles and original trade context."""
         eval_time = time.time() if now is None else now
+
+        # Financial and account-level suitability checks
+        orig_dir = str(original_context.get("direction", "UNKNOWN"))
+        if balance is not None and proposed_stake is not None and balance < proposed_stake:
+            return MSAResult(
+                decision=MSADecision.UNSUITABLE,
+                original_direction=orig_dir,
+                current_regime=RegimeName.INSUFFICIENT_DATA,
+                structural_status=StructuralStatus.UNDEFINED,
+                adverse_momentum="UNKNOWN",
+                adverse_displacement=0.0,
+                recovery_confirmation=False,
+                rejection_reasons=("insufficient_balance",),
+                explanation=f"Account balance ${balance:.2f} cannot cover recovery stake ${proposed_stake:.2f}.",
+            )
+        if step is not None and step >= 2:
+            return MSAResult(
+                decision=MSADecision.UNSUITABLE,
+                original_direction=orig_dir,
+                current_regime=RegimeName.INSUFFICIENT_DATA,
+                structural_status=StructuralStatus.UNDEFINED,
+                adverse_momentum="UNKNOWN",
+                adverse_displacement=0.0,
+                recovery_confirmation=False,
+                rejection_reasons=("max_recoveries_exceeded",),
+                explanation="Maximum Martingale recoveries (2) reached.",
+            )
+        if payout is not None and payout < 80:
+            return MSAResult(
+                decision=MSADecision.UNSUITABLE,
+                original_direction=orig_dir,
+                current_regime=RegimeName.INSUFFICIENT_DATA,
+                structural_status=StructuralStatus.UNDEFINED,
+                adverse_momentum="UNKNOWN",
+                adverse_displacement=0.0,
+                recovery_confirmation=False,
+                rejection_reasons=("payout_below_minimum",),
+                explanation=f"Broker payout {payout}% is below 80% minimum.",
+            )
 
         # Filter strictly closed candles (time + timeframe <= now) if now provided
         s = self.settings
@@ -427,7 +470,14 @@ def evaluate_martingale_suitability(
     original_context: dict[str, Any],
     now: float | None = None,
     settings: StrategySettings = STRATEGY_SETTINGS,
+    balance: float | None = None,
+    proposed_stake: float | None = None,
+    step: int | None = None,
+    payout: float | None = None,
 ) -> MSAResult:
     """Convenience function to evaluate Martingale suitability."""
     assessor = MartingaleSuitabilityAssessor(settings)
-    return assessor.evaluate(candles, original_context, now=now)
+    return assessor.evaluate(
+        candles, original_context, now=now,
+        balance=balance, proposed_stake=proposed_stake, step=step, payout=payout,
+    )

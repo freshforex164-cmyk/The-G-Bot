@@ -218,6 +218,8 @@ class MartingaleStatus:
     COMPLETED_LOSS = "COMPLETED_LOSS"
     SETTLEMENT_UNKNOWN = "SETTLEMENT_UNKNOWN"
     PAUSED = "PAUSED"
+    EXPIRED = "expired"
+    MRVC_INVALIDATED = "mrvc_invalidated"
 
 
 @dataclass

@@ -120,6 +120,8 @@ class FakeBroker:
     async def balance(self):
         if self.w.balance_exc is not None:
             raise self.w.balance_exc
+        if getattr(self.w, "balance_val", None) is not None:
+            return float(self.w.balance_val)
         settled = sum(1 for _ in self.w.placed)
         return 10000.0 + settled   # changes after each trade so refreshes are observable
 

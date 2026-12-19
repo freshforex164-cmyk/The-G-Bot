@@ -555,7 +555,7 @@ class TelegramCommandHandler:
                     self.subscribers.set_subscribed, chat_id, False
                 )
                 text = "Signals are off." if changed else "Signals are already off."
-                if self.roster is not None and self.roster.is_active(chat_id):
+                if self._autotrade_allowed(chat_id):
                     self._stop_autotrade_in_background(chat_id)
                     text += " Auto-Trade is stopping; open trades finish first."
                 await self._render_menu(chat_id, text, self._keyboard(chat_id))

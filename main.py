@@ -680,6 +680,7 @@ async def run_serve() -> None:
             pair, candle, STRATEGY_SETTINGS.timeframe_seconds
         ),
     )
+    scanner.roster = roster
     handler = TelegramCommandHandler(
         bot,
         subscribers,

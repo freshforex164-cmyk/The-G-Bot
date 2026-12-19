@@ -335,6 +335,7 @@ class UserWorker:
             terminal_statuses = (
                 MartingaleStatus.COMPLETED_SUCCESS,
                 MartingaleStatus.COMPLETED_LOSS,
+                MartingaleStatus.IDLE,
                 "completed_success",
                 "entire_sequence_lost",
                 "expired",
@@ -428,6 +429,20 @@ class UserWorker:
         if previous.mode != s.mode:
             self.invalidate_balance_cache()
         if s.stake_mode != "martingale" and previous.stake_mode == "martingale":
+            if self._sequence and isinstance(self._sequence, MartingaleSequenceRecord):
+                terminal_statuses = (MartingaleStatus.COMPLETED_SUCCESS, MartingaleStatus.COMPLETED_LOSS, "expired", "mrvc_invalidated")
+                if self._sequence.status not in terminal_statuses:
+                    self._sequence.status = MartingaleStatus.PAUSED
+                    self._sequence.recovery_pending = True
+                    try:
+                        asyncio.create_task(self._repo.update_martingale_sequence(
+                            self._sequence.sequence_id,
+                            status=MartingaleStatus.PAUSED,
+                            recovery_pending=True,
+                            updated_at=self._clock.utcnow(),
+                        ))
+                    except Exception:
+                        pass
             self._sequence = None
             self._martingale_active = False
             self.stakes.step = 0
@@ -1790,6 +1805,9 @@ class UserWorker:
                     MartingaleStatus.SETTLEMENT_UNKNOWN,
                     MartingaleStatus.INITIAL_TRADE_OPEN,
                     MartingaleStatus.RECOVERY_TRADE_OPEN,
+                    MartingaleStatus.PAUSED,
+                    MartingaleStatus.RECOVERY_PENDING,
+                    "active",
                 ):
                     out = TradeOutcome(last_trade.outcome, None)
                     await self._apply_reconciled_settlement(broker, seq, last_trade, last_ref or "", out, last_trade.profit)
@@ -2275,10 +2293,21 @@ class UserWorker:
 
         settled_at_ts = info.get("settled_at_ts", now)
         if now - settled_at_ts > 60:
-            log.info("recovery expired for sequence %s", self._sequence.get("id") if self._sequence else "")
+            seq_id = getattr(self._sequence, "sequence_id", None) or (self._sequence.get("id") if isinstance(self._sequence, dict) else "")
+            log.info("recovery expired for sequence %s", seq_id)
             if self._sequence:
-                self._sequence["status"] = "expired"
-                await self._record_sequence(info, ref)
+                if isinstance(self._sequence, MartingaleSequenceRecord):
+                    self._sequence.status = MartingaleStatus.EXPIRED
+                    self._sequence.recovery_pending = False
+                    await self._repo.update_martingale_sequence(
+                        self._sequence.sequence_id,
+                        status=MartingaleStatus.EXPIRED,
+                        recovery_pending=False,
+                        updated_at=self._clock.utcnow(),
+                    )
+                elif isinstance(self._sequence, dict):
+                    self._sequence["status"] = "expired"
+                    await self._record_sequence(info, ref)
                 self._sequence = None
             self._recovery_pending = None
             self._martingale_active = False
@@ -2316,8 +2345,18 @@ class UserWorker:
                     f"⚠️ Martingale Recovery Aborted: Market structure invalidated setup thesis ({mrvc_result.reason}). Resetting sequence."
                 )
                 if self._sequence:
-                    self._sequence["status"] = "mrvc_invalidated"
-                    await self._record_sequence(info, ref)
+                    if isinstance(self._sequence, MartingaleSequenceRecord):
+                        self._sequence.status = MartingaleStatus.MRVC_INVALIDATED
+                        self._sequence.recovery_pending = False
+                        await self._repo.update_martingale_sequence(
+                            self._sequence.sequence_id,
+                            status=MartingaleStatus.MRVC_INVALIDATED,
+                            recovery_pending=False,
+                            updated_at=self._clock.utcnow(),
+                        )
+                    elif isinstance(self._sequence, dict):
+                        self._sequence["status"] = "mrvc_invalidated"
+                        await self._record_sequence(info, ref)
                     self._sequence = None
                 self._recovery_pending = None
                 self._martingale_active = False
@@ -2332,7 +2371,9 @@ class UserWorker:
         recover.meta["mrvc_approved_at"] = now
         recover.meta["msa_approved_at"] = now
         if self._sequence:
-            recover.meta["sequence_id"] = self._sequence["id"]
+            seq_id = getattr(self._sequence, "sequence_id", None) or (self._sequence.get("id") if isinstance(self._sequence, dict) else None)
+            if seq_id:
+                recover.meta["sequence_id"] = seq_id
         self._recovery_pending = None
         try:
             await self._try_trade(broker, recover, self.settings, (), pushed=True)

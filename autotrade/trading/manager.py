@@ -107,7 +107,17 @@ class TradingManager:
     async def start(self, user_id: str) -> dict[str, Any]:
         async with self._lock(user_id):
             if self.is_running(user_id):
-                return self._workers[user_id].snapshot()
+                w = self._workers.get(user_id)
+                if w and not w._stop.is_set():
+                    return w.snapshot()
+                # Previous worker is stopping: wait for task to finish cleanly
+                old_task = self._tasks.get(user_id)
+                if old_task:
+                    try:
+                        await asyncio.wait_for(asyncio.shield(old_task), timeout=5.0)
+                    except (asyncio.TimeoutError, asyncio.CancelledError):
+                        old_task.cancel()
+                        await asyncio.gather(old_task, return_exceptions=True)
             if self.halted:
                 raise TradingHalted("trading is halted by the operator")
             if sum(1 for u in self._tasks if self.is_running(u)) + len(self._starting) >= self.cfg.max_workers:
@@ -200,7 +210,7 @@ class TradingManager:
             worker = self._workers.get(user_id)
             if worker and hasattr(worker, "assert_configuration_change"):
                 worker.assert_configuration_change(new)
-            if new.stake_mode == MARTINGALE and (cur.stake_mode != MARTINGALE or new.mode != cur.mode):
+            if new.stake_mode == MARTINGALE and cur.stake_mode != MARTINGALE:
                 await self._qualify_martingale(user_id, new)
             if worker and hasattr(worker, "_execution_lock"):
                 if hasattr(worker, "assert_configuration_change"):

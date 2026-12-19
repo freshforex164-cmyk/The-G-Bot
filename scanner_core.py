@@ -249,10 +249,14 @@ class SignalScanner:
         return self.asset_matches
 
     def _selected_symbols(self) -> set[str]:
+        roster = getattr(self, "roster", None)
         selected = {
             subscriber.selected_asset
             for subscriber in self.subscribers.subscribers.values()
-            if subscriber.subscribed and subscriber.selected_asset
+            if subscriber.selected_asset and (
+                subscriber.subscribed
+                or (roster is not None and roster.is_active(subscriber.chat_id))
+            )
         }
         return {str(symbol) for symbol in selected}
 
@@ -535,11 +539,7 @@ class SignalScanner:
                 attempt + 1,
                 ASSET_SUBSCRIBE_ATTEMPTS,
             )
-        if not available:
-            if symbol not in self._selected_symbols():
-                async with self._reconcile_lock:
-                    await self._drop_stream(symbol)
-            return None
+        # Persist valid open asset choice into subscriber store and schedule stream setup
         await asyncio.to_thread(self.subscribers.set_asset, chat_id, symbol)
         self._unselected_since.pop(symbol, None)
         self._schedule_selected_stream_setup()

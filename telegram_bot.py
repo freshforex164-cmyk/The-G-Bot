@@ -726,19 +726,35 @@ class TelegramCommandHandler(core.TelegramCommandHandler):
                     chosen_kind = data.removeprefix("at:set_kind:")
                     async def handle_kind_step():
                         try:
+                            ctx = self._menu_context.get(chat_id, "")
                             if chosen_kind == "demo":
                                 await self.autotrade.client.update_settings(int(chat_id), {"mode": "demo"})
-                                await self._render_autotrade_step(chat_id, "account", sender_id, notice="✅ Switched to Demo Account.\n\n")
-                            elif chosen_kind == "live":
-                                sessions = await self.autotrade.client.auth_status(int(chat_id))
-                                if (sessions.get("real") or {}).get("status") == "active":
-                                    await self.autotrade.client.update_settings(int(chat_id), {"mode": "live", "confirm_live": True})
-                                    await self._render_autotrade_step(chat_id, "account", sender_id, notice="✅ Switched to Real Account.\n\n")
+                                if ctx in ("account", "menu:account"):
+                                    await self._navigate(chat_id, "account", sender_id)
                                 else:
-                                    await self._render_autotrade_step(chat_id, "account", sender_id, notice="⚠️ Real account is not connected. Connect via browser pairing or SSID first.\n\n")
+                                    await self._render_autotrade_step(chat_id, "account", sender_id, notice="✅ Switched to Demo Account.\n\n")
+                            elif chosen_kind in ("live", "real"):
+                                sessions = await self.autotrade.client.auth_status(int(chat_id))
+                                real_s = sessions.get("real") or {}
+                                if real_s.get("present") and real_s.get("status") in ("active", "valid"):
+                                    await self.autotrade.client.update_settings(int(chat_id), {"mode": "live", "confirm_live": True})
+                                    if ctx in ("account", "menu:account"):
+                                        await self._navigate(chat_id, "account", sender_id)
+                                    else:
+                                        await self._render_autotrade_step(chat_id, "account", sender_id, notice="✅ Switched to Real Account.\n\n")
+                                else:
+                                    err_msg = "⚠️ Real account is not connected. Connect via browser pairing or SSID first.\n\n"
+                                    if ctx in ("account", "menu:account"):
+                                        await self._navigate(chat_id, "account", sender_id)
+                                    else:
+                                        await self._render_autotrade_step(chat_id, "account", sender_id, notice=err_msg)
                         except Exception as exc:
                             err = getattr(exc, "message", None) or str(exc)
-                            await self._render_autotrade_step(chat_id, "account", sender_id, notice=f"⚠️ {html.escape(err)}\n\n")
+                            ctx = self._menu_context.get(chat_id, "")
+                            if ctx in ("account", "menu:account"):
+                                await self._navigate(chat_id, "account", sender_id)
+                            else:
+                                await self._render_autotrade_step(chat_id, "account", sender_id, notice=f"⚠️ {html.escape(err)}\n\n")
                     task = asyncio.create_task(handle_kind_step())
                 else:
                     nav_target = data[5:] if data.startswith("menu:") else data
