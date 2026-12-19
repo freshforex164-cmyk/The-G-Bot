@@ -72,6 +72,16 @@ create table if not exists autotrade_balances (
 );
 alter table autotrade_balances enable row level security;
 
+create table if not exists autotrade_notification_log (
+  user_id     text not null,
+  client_ref  text not null,
+  event_type  text not null,
+  created_at  timestamptz not null default now(),
+  primary key (user_id, client_ref, event_type)
+);
+create index if not exists autotrade_notif_ref on autotrade_notification_log (client_ref);
+alter table autotrade_notification_log enable row level security;
+
 create table if not exists autotrade_shadow_trades (
   id                     text        primary key,
   experiment_id          text        not null,
@@ -424,6 +434,24 @@ class PostgresRepository:
                values (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,coalesce(%s, now()))""",
             (t.user_id, t.client_ref, t.mode, t.asset, t.direction, t.stake, t.expiry_seconds, t.status,
              t.broker_trade_id, t.payout, t.reason, json.dumps(t.meta), t.opened_at))
+
+    async def get_trade(self, user_id: str, client_ref: str) -> TradeRecord | None:
+        rows = await self._all(f"select {_TRADE_SELECT} from autotrade_trades where user_id=%s and client_ref=%s", (user_id, client_ref))
+        return _trade(rows[0]) if rows else None
+
+    async def record_notification_event(self, user_id: str, client_ref: str, event_type: str) -> bool:
+        stmt = """
+            insert into autotrade_notification_log (user_id, client_ref, event_type)
+            values (%s, %s, %s)
+            on conflict (user_id, client_ref, event_type) do nothing
+            returning 1
+        """
+        try:
+            rows = await self._all(stmt, (user_id, client_ref, event_type))
+            return bool(rows)
+        except Exception as exc:
+            log.warning("Notification event recording failed (%s); allowing delivery", exc)
+            return True
 
     async def update_trade(self, user_id, client_ref, **changes: Any) -> None:
         valid_changes = {c: v for c, v in changes.items() if c in _TRADE_COLUMNS}

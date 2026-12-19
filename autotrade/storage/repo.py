@@ -54,7 +54,9 @@ class Repository(Protocol):
     async def get_settings(self, user_id: str) -> TradingSettings: ...
     async def save_settings(self, user_id: str, settings: TradingSettings) -> None: ...
     async def insert_trade(self, trade: TradeRecord) -> None: ...
+    async def get_trade(self, user_id: str, client_ref: str) -> TradeRecord | None: ...
     async def update_trade(self, user_id: str, client_ref: str, **changes: Any) -> None: ...
+    async def record_notification_event(self, user_id: str, client_ref: str, event_type: str) -> bool: ...
     async def open_trades(self, user_id: str) -> list[TradeRecord]: ...
     async def realized_pnl_since(self, user_id: str, since: datetime, mode: str) -> float: ...
     async def recent_trades(self, user_id: str, limit: int, mode: str | None = None) -> list[TradeRecord]: ...
@@ -149,6 +151,21 @@ class InMemoryRepository:
 
     async def insert_trade(self, trade: TradeRecord) -> None:
         self.trades.append(copy.deepcopy(trade))
+
+    async def get_trade(self, user_id: str, client_ref: str) -> TradeRecord | None:
+        for t in self.trades:
+            if t.user_id == user_id and t.client_ref == client_ref:
+                return copy.deepcopy(t)
+        return None
+
+    async def record_notification_event(self, user_id: str, client_ref: str, event_type: str) -> bool:
+        if not hasattr(self, "_notification_events"):
+            self._notification_events = set()
+        key = (user_id, client_ref, event_type)
+        if key in self._notification_events:
+            return False
+        self._notification_events.add(key)
+        return True
 
     async def update_trade(self, user_id: str, client_ref: str, **changes: Any) -> None:
         for t in self.trades:

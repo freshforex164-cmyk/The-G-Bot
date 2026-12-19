@@ -115,6 +115,7 @@ class TradeSuitabilityEngine:
         historical_outcomes: Sequence[dict[str, Any]] | None = None,
         regime_result: MarketRegimeResult | None = None,
         setup_result: SetupClassificationResult | None = None,
+        setup: str | None = None,
     ) -> TSEResult:
         """Evaluate an individual trade opportunity from closed candles."""
         eval_time = time.time() if now is None else now
@@ -197,7 +198,7 @@ class TradeSuitabilityEngine:
                 )
 
         # Cache check
-        cache_key = (asset, norm_dir, candle_time, round(latest.close, 6))
+        cache_key = (asset, norm_dir, candle_time, round(latest.close, 6), setup or "")
         if cache_key in self._cache:
             hit = self._cache[cache_key]
             self._cache.move_to_end(cache_key)
@@ -235,10 +236,27 @@ class TradeSuitabilityEngine:
             or (norm_dir == "SELL" and is_bullish_trend)
         )
 
+        # Identify whether this is a structurally recognized trend pullback/retracement
+        is_pullback = (
+            bool(setup and "PULLBACK" in setup)
+            or (
+                setup_result is not None
+                and setup_result.setup_type in (SetupType.SELL_PULLBACK, SetupType.BUY_PULLBACK)
+                and setup_result.direction == norm_dir
+                and setup is not None
+            )
+        )
+
         if is_trend_aligned:
             supporting.append(f"trend_direction_aligned_{regime.value.lower()}")
+        elif is_pullback:
+            # A confirmed trend pullback retracement is structurally evaluated rather than rejected as countertrend
+            if struct_status in (StructuralStatus.INTACT, StructuralStatus.PULLBACK, StructuralStatus.TESTING):
+                supporting.append("trend_pullback_structurally_confirmed")
+            else:
+                warnings.append(f"trend_pullback_with_structural_status_{struct_status.value.lower()}")
         elif is_countertrend:
-            # Countertrend trades require exceptional setup quality and testing structure
+            # Genuine countertrend trades (not a recognized pullback setup) require exceptional setup quality
             if regime in (RegimeName.STRONG_UPTREND, RegimeName.STRONG_DOWNTREND):
                 rejections.append("countertrend_in_strong_regime_unsupported")
             else:
@@ -251,13 +269,15 @@ class TradeSuitabilityEngine:
 
         # 4. Dimension 2: Setup Quality Assessment
         setup_type = setup_result.setup_type
+        if is_pullback and setup_type == SetupType.UNCLEAR:
+            setup_type = SetupType.SELL_PULLBACK if norm_dir == "SELL" else SetupType.BUY_PULLBACK
 
         # Direction match with setup classifier
-        if setup_result.direction not in ("NONE", norm_dir):
+        if setup_result.direction not in ("NONE", norm_dir) and not is_pullback:
             rejections.append(f"setup_direction_contradiction_{setup_result.direction.lower()}")
 
         if setup_type == SetupType.UNCLEAR:
-            if not is_trend_aligned:
+            if not is_trend_aligned and not is_pullback:
                 rejections.append("unclear_setup_structure")
             else:
                 warnings.append("setup_unconfirmed_pending_confirmation")
@@ -357,16 +377,28 @@ class TradeSuitabilityEngine:
             supporting.append("no_historical_data_neutral")
 
         # 9. Decision Synthesis
+        is_pullback_approved = (
+            is_pullback
+            and not rejections
+            and not warnings
+            and struct_status in (StructuralStatus.INTACT, StructuralStatus.PULLBACK, StructuralStatus.TESTING)
+            and (setup_result is None or setup_result.pullback_depth_ratio <= 0.70)
+        )
+
         if rejections:
             decision = TSEDecision.REJECTED
             explanation = f"Trade rejected: {'; '.join(rejections)}."
-        elif warnings or setup_type == SetupType.UNCLEAR or not is_trend_aligned:
+        elif warnings or (setup_type == SetupType.UNCLEAR and not is_pullback):
             decision = TSEDecision.CAUTION
             reasons_summary = warnings if warnings else ["setup_requires_further_confirmation"]
             explanation = f"Trade deferred for caution: {'; '.join(reasons_summary)}."
+        elif not is_trend_aligned and not is_pullback_approved:
+            decision = TSEDecision.CAUTION
+            explanation = "Trade deferred for caution: countertrend setup requires further confirmation."
         else:
             decision = TSEDecision.APPROVED
-            explanation = f"Trade approved: {regime.value} {setup_type.value} with intact structure."
+            setup_desc = "pullback retracement" if is_pullback else "continuation"
+            explanation = f"Trade approved: {regime.value} {setup_type.value} ({setup_desc}) with intact structure."
 
         result = TSEResult(
             decision=decision,

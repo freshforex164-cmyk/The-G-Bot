@@ -28,6 +28,18 @@ from strategy.model import Signal
 from strategy.price_action import setup_label
 from subscriber_store import SubscriberStore
 
+def _normalize_asset(symbol: str) -> str:
+    if not symbol:
+        return ""
+    s = symbol.strip().upper().replace("/", "").replace("-", "")
+    if s.endswith("_OTC"):
+        s = s[:-4] + "_otc"
+    return s
+
+
+def _assets_match(a: str, b: str) -> bool:
+    return _normalize_asset(a) == _normalize_asset(b)
+
 logger = logging.getLogger("gbot.telegram")
 
 def configured_timezone() -> ZoneInfo:
@@ -1442,11 +1454,21 @@ class SubscriberFanoutNotifier:
         auto_ids: set[int] = set()
         for chat_id in self.roster.active_ids():
             try:
-                if int(chat_id) > 0:          # private chats only: groups/channels are not accounts
-                    auto_ids.add(int(chat_id))
+                cid = int(chat_id)
+                if cid <= 0:          # private chats only: groups/channels are not accounts
+                    continue
+                # Strict user-specific asset authorization when subscriber records are available
+                store_subs = getattr(self.subscribers, "subscribers", None)
+                if isinstance(store_subs, dict):
+                    sub = store_subs.get(cid)
+                    if sub is not None and getattr(sub, "selected_asset", None):
+                        if not _assets_match(sub.selected_asset, signal.pair):
+                            continue
+                auto_ids.add(cid)
             except (TypeError, ValueError):
                 continue
-        self.autotrade_handoffs += self.mirror_to_autotrade(sorted(auto_ids), signal)
+        if auto_ids:
+            self.autotrade_handoffs += self.mirror_to_autotrade(sorted(auto_ids), signal)
         return auto_ids
 
     async def send(self, signal: Signal) -> str:

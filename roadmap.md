@@ -129,3 +129,10 @@ Strategy/filter changes are outside this UI-only request.
 - [x] Restart & running continuity: Resumes across worker restarts and runs continuously during normal operation.
 - [x] Comprehensive test coverage: 11 tests added in `autotrade/tests/test_martingale_persistent_reconciliation.py` (1106 total tests passed, 0 failures).
 - [ ] Live Oracle VPS verification: NOT RUN (requires operator deployment).
+
+### Unified Trading System Coordination & Reliability (Production Implementation)
+- **TSE & Strategy Engine Coordination**: TSE now recognizes trend pullback/retracements via setup parameter (`UP_PULLBACK_SELL` / `DOWN_PULLBACK_BUY`) and approves them when structural status is INTACT, PULLBACK, or TESTING with ATR validity, avoiding false countertrend rejections. Added strategy state snapshot/restore so rejected setups never leave the engine frozen in `AWAIT_CONTINUATION`.
+- **Cross-User Asset Leakage Prevention**: Enforced strict asset authorization at Telegram fanout, worker ingestion (`submit_signal`), and execution dispatch. Normalized symbols (`EURUSD_otc`) and bound Martingale recovery exclusively to original sequence assets.
+- **Martingale Recovery & MSA Reliability**: Extended recovery grace window to 180s (`RECOVERY_MAX_GRACE_SECONDS = 180.0`). Temporary candle-history delays or `DATA_UNAVAILABLE` now trigger bounded exponential backoff rather than early expiry. Corrected MRVC validation flow in `_process_recovery`.
+- **Settlement & Notification Idempotency**: Added `autotrade_notification_log` table with unique constraint `(user_id, client_ref, event_type)` in PostgreSQL and InMemoryRepository. Wrapped final settlement win/loss alerts so duplicate notifications and sequence transitions are rejected.
+- **Test Suite**: Added `tests/test_unified_trading_system_coordination.py` covering all coordination interaction flows. Full root suite passed (682 passed, 22 subtests).

@@ -46,6 +46,17 @@ SEEN_SIGNAL_IDS = 500
 TRADE_EXPIRY_SECONDS = 60
 # Pre-order balance read: a slow broker answer must not let the signal expire (the last reading is used instead).
 PRE_ORDER_BALANCE_TIMEOUT = 2.5
+RECOVERY_MAX_GRACE_SECONDS = 180.0
+
+
+def _normalize_asset(symbol: str) -> str:
+    if not symbol:
+        return ""
+    s = symbol.strip().upper().replace("/", "").replace("-", "")
+    if s.endswith("_OTC"):
+        s = s[:-4] + "_otc"
+    return s
+
 BALANCE_CACHE_MAX_AGE_SECONDS = 30.0
 BALANCE_REFRESH_INTERVAL_SECONDS = 15.0
 INACTIVITY_SECONDS = 300
@@ -215,6 +226,8 @@ class UserWorker:
         self._last_balance_error: str | None = None
         self._balance_lock = asyncio.Lock()
         self._balance_refresh_task: asyncio.Task | None = None
+        self._settled_refs: set[str] = set()
+        self._notified_events: set[tuple[str, str, str]] = set()
         self.signals_received = 0
         self.stakes = StakeTracker()
         self.last_route: dict | None = None
@@ -491,6 +504,27 @@ class UserWorker:
         t = self._clock.monotonic() if now is None else now
         return sum(1 for ref in self._trackers if self._open_until.get(ref, float("inf")) > t)
 
+    def _is_asset_authorized(self, asset: str, authorized_asset: str | None) -> bool:
+        if not authorized_asset:
+            return True
+        return _normalize_asset(asset) == _normalize_asset(authorized_asset)
+
+    async def _record_notification_event(self, client_ref: str, event_type: str) -> bool:
+        if not client_ref:
+            return True
+        key = (self.user_id, client_ref, event_type)
+        if key in self._notified_events:
+            return False
+        try:
+            recorded = await self._repo.record_notification_event(self.user_id, client_ref, event_type)
+            if not recorded:
+                self._notified_events.add(key)
+                return False
+        except Exception:
+            pass
+        self._notified_events.add(key)
+        return True
+
     def snapshot(self) -> dict:
         return {"status": self.status.value, "last_error": self.last_error, "last_skip_reason": self.last_reject,
                 "open_trades": self.open_count, "follow_signals": self.settings.follow_signals,
@@ -536,6 +570,22 @@ class UserWorker:
             return "duplicate"
         if self._expired(d):
             return "expired"
+
+        # Strict user-specific asset authorization at ingestion
+        recovery = d.meta.get("martingale_recovery") is True
+        if recovery and self._sequence:
+            rec_asset = getattr(self._sequence, "asset", None) or (self._sequence.get("asset") if isinstance(self._sequence, dict) else None)
+            if rec_asset and not self._is_asset_authorized(d.asset, rec_asset):
+                self._note("asset_mismatch")
+                return "rejected_asset_mismatch"
+        elif self._selected_asset is not None and not recovery:
+            authorized = {self._selected_asset}
+            if self.settings.symbol_otc:
+                authorized.add(self.settings.symbol_otc)
+            if not any(self._is_asset_authorized(d.asset, a) for a in authorized if a):
+                self._note("asset_mismatch")
+                return "rejected_asset_mismatch"
+
         if d.signal_id:
             self._seen.append(d.signal_id)
         if "signal_received_mono" not in d.meta:
@@ -543,7 +593,8 @@ class UserWorker:
         if "decision_done_mono" not in d.meta:
             d.meta["decision_done_mono"] = self._clock.monotonic()
         self.signals_received += 1
-        if d.asset == (self._selected_asset or self.settings.symbol_otc):
+        active_target = self._selected_asset or self.settings.symbol_otc
+        if self._is_asset_authorized(d.asset, active_target):
             self._idle_since = self._clock.monotonic()
         self._pending.append(d)
         if self._wake is not None:
@@ -982,10 +1033,19 @@ class UserWorker:
             if self._rotation_pending or s != self.settings:
                 self._note('asset_rotation_pending')
                 return
-            if not pushed and self._selected_asset and d.asset != self._selected_asset:
-                self._note('asset_not_active')
-                return
             recovery = d.meta.get("martingale_recovery") is True
+            if recovery and self._sequence:
+                rec_asset = getattr(self._sequence, "asset", None) or (self._sequence.get("asset") if isinstance(self._sequence, dict) else None)
+                if rec_asset and not self._is_asset_authorized(d.asset, rec_asset):
+                    self._note('asset_not_active')
+                    return
+            elif self._selected_asset is not None and not recovery:
+                authorized = {self._selected_asset}
+                if s.symbol_otc:
+                    authorized.add(s.symbol_otc)
+                if not any(self._is_asset_authorized(d.asset, a) for a in authorized if a):
+                    self._note('asset_not_active')
+                    return
             if self._selection_idle:
                 self._note("no_ready_eligible_asset")
                 return
@@ -1010,7 +1070,7 @@ class UserWorker:
                         self._note("recovery_not_pending")
                         return
                 approved_at = d.meta.get("mrvc_approved_at") or d.meta.get("msa_approved_at")
-                if approved_at is None or self._clock.utcnow().timestamp() - approved_at >= 60:
+                if approved_at is None or self._clock.utcnow().timestamp() - approved_at >= 120:
                     self._note("mrvc_approval_stale")
                     return
             effective_stake_mode = self.experiment.trading_type if self.experiment else s.stake_mode
@@ -1458,8 +1518,24 @@ class UserWorker:
                 self.stakes.step = 0
             return
 
+        # Prevent duplicate sequence advancement if this step was already reconciled
+        if (
+            current_seq.status == MartingaleStatus.RECOVERY_PENDING
+            and current_seq.recovery_pending
+            and current_seq.last_confirmed_outcome == out.result
+            and last_ref in self._settled_refs
+        ):
+            log.info(
+                "Sequence %s already processed settlement outcome %s for %s; skipping duplicate advance",
+                current_seq.sequence_id,
+                out.result,
+                last_ref,
+            )
+            return
+
         settled_at = self._clock.utcnow()
         if last_ref:
+            self._settled_refs.add(last_ref)
             await self._repo.update_trade(
                 self.user_id,
                 last_ref,
@@ -1499,22 +1575,25 @@ class UserWorker:
         balance = await self._refresh_balance(broker)
         if last_ref:
             setup = (last_trade.reason if last_trade else "") or ""
-            self._alert(
-                settled_text(
-                    mode=current_seq.mode,
-                    asset=current_seq.asset,
-                    direction=current_seq.direction,
-                    stake=stake,
-                    outcome=out.result,
-                    profit=profit_val,
-                    balance=balance,
-                    setup=setup,
-                    win_streak=self.stakes.win_streak,
-                    step=current_seq.current_step,
-                    martingale=True,
-                ),
-                reply_to=last_ref,
-            )
+            if await self._record_notification_event(last_ref, f"settled_{out.result}"):
+                self._alert(
+                    settled_text(
+                        mode=current_seq.mode,
+                        asset=current_seq.asset,
+                        direction=current_seq.direction,
+                        stake=stake,
+                        outcome=out.result,
+                        profit=profit_val,
+                        balance=balance,
+                        setup=setup,
+                        win_streak=self.stakes.win_streak,
+                        step=current_seq.current_step,
+                        martingale=True,
+                    ),
+                    reply_to=last_ref,
+                )
+            else:
+                log.info("Duplicate settlement notification suppressed for %s (%s)", last_ref, out.result)
         await self._on_settled(current_seq.mode)
 
         if out.result == "win":
@@ -2030,11 +2109,14 @@ class UserWorker:
                 balance = await self._refresh_balance(broker)
                 if info:
                     s = self.settings
-                    self._alert(settled_text(mode=info["mode"], asset=info["asset"], direction=info["direction"],
-                                             stake=stake, outcome=out.result, profit=profit, balance=balance,
-                                             setup=info.get("setup", ""), win_streak=self.stakes.win_streak,
-                                             step=self.stakes.step, martingale=s.stake_mode == "martingale"),
-                                reply_to=ref)
+                    if await self._record_notification_event(ref, f"settled_{out.result}"):
+                        self._alert(settled_text(mode=info["mode"], asset=info["asset"], direction=info["direction"],
+                                                 stake=stake, outcome=out.result, profit=profit, balance=balance,
+                                                 setup=info.get("setup", ""), win_streak=self.stakes.win_streak,
+                                                 step=self.stakes.step, martingale=s.stake_mode == "martingale"),
+                                    reply_to=ref)
+                    else:
+                        log.info("Duplicate settlement notification suppressed for %s (%s)", ref, out.result)
                 await self._on_settled(info.get("mode") or self.settings.mode)
                 if not self._rotation_pending and info.get("settings", self.settings) == self.settings:
                     recover = self._recovery_decision(out.result, info)
@@ -2358,9 +2440,9 @@ class UserWorker:
         now = self._clock.utcnow().timestamp()
 
         settled_at_ts = info.get("settled_at_ts", now)
-        if now - settled_at_ts > 60:
+        if now - settled_at_ts > RECOVERY_MAX_GRACE_SECONDS:
             seq_id = getattr(self._sequence, "sequence_id", None) or (self._sequence.get("id") if isinstance(self._sequence, dict) else "")
-            log.info("recovery expired for sequence %s", seq_id)
+            log.info("recovery expired for sequence %s (grace window %ss exceeded)", seq_id, RECOVERY_MAX_GRACE_SECONDS)
             if self._sequence:
                 if isinstance(self._sequence, MartingaleSequenceRecord):
                     self._sequence.status = MartingaleStatus.EXPIRED
@@ -2381,58 +2463,72 @@ class UserWorker:
             return
 
         reader = getattr(broker, "candle_history", None)
-        if callable(reader):
+        if not callable(reader):
+            retries = info.get("recovery_retries", 0) + 1
+            info["recovery_retries"] = retries
+            backoff = min(15.0, 3.0 + 1.5 * retries)
+            self._recovery_retry_at = self._clock.monotonic() + backoff
+            log.info("Broker candle history reader unavailable for %s; retrying in %.1fs", recover.asset, backoff)
+            return
+
+        candles = ()
+        try:
+            raw = await asyncio.wait_for(reader(recover.asset, 60, 60 * 35), timeout=5)
+            readiness = ready_history(raw, now)
+            candles = readiness.candles if readiness.ready else ()
+        except Exception:
             candles = ()
-            try:
-                raw = await asyncio.wait_for(reader(recover.asset, 60, 60 * 35), timeout=5)
-                readiness = ready_history(raw, now)
-                candles = readiness.candles if readiness.ready else ()
-            except Exception:
-                candles = ()
 
-            orig_context = (
-                recover.meta.get("original_context")
-                or info.get("meta", {}).get("original_context")
-                or {}
+        orig_context = (
+            recover.meta.get("original_context")
+            or info.get("meta", {}).get("original_context")
+            or {}
+        )
+        mrvc_result = validate_recovery_thesis(candles, orig_context, now)
+        self.last_intelligence["mrvc"] = {
+            "decision": mrvc_result.decision.value,
+            "reason": mrvc_result.reason,
+            "asset": recover.asset,
+            "at": now,
+        }
+        if getattr(mrvc_result, "msa", None) is not None:
+            self.last_intelligence["msa"] = mrvc_result.msa.to_dict()
+
+        if mrvc_result.decision == MRVCDecision.INVALIDATED:
+            log.info("MRVC invalidated recovery for user %s on %s: %s", self.user_id, recover.asset, mrvc_result.reason)
+            self._alert(
+                f"⚠️ Martingale Recovery Aborted: Market structure invalidated setup thesis ({mrvc_result.reason}). Resetting sequence."
             )
-            mrvc_result = validate_recovery_thesis(candles, orig_context, now)
-            self.last_intelligence["mrvc"] = {
-                "decision": mrvc_result.decision.value,
-                "reason": mrvc_result.reason,
-                "asset": recover.asset,
-                "at": now,
-            }
-            if getattr(mrvc_result, "msa", None) is not None:
-                self.last_intelligence["msa"] = mrvc_result.msa.to_dict()
+            if self._sequence:
+                if isinstance(self._sequence, MartingaleSequenceRecord):
+                    self._sequence.status = MartingaleStatus.MRVC_INVALIDATED
+                    self._sequence.recovery_pending = False
+                    await self._repo.update_martingale_sequence(
+                        self._sequence.sequence_id,
+                        status=MartingaleStatus.MRVC_INVALIDATED,
+                        recovery_pending=False,
+                        updated_at=self._clock.utcnow(),
+                    )
+                elif isinstance(self._sequence, dict):
+                    self._sequence["status"] = "mrvc_invalidated"
+                    await self._record_sequence(info, ref)
+                self._sequence = None
+            self._recovery_pending = None
+            self._martingale_active = False
+            self.stakes.step = 0
+            self._schedule_reassessment(broker, recover.asset)
+            return
 
-            if mrvc_result.decision == MRVCDecision.INVALIDATED:
-                log.info("MRVC invalidated recovery for user %s on %s: %s", self.user_id, recover.asset, mrvc_result.reason)
-                self._alert(
-                    f"⚠️ Martingale Recovery Aborted: Market structure invalidated setup thesis ({mrvc_result.reason}). Resetting sequence."
-                )
-                if self._sequence:
-                    if isinstance(self._sequence, MartingaleSequenceRecord):
-                        self._sequence.status = MartingaleStatus.MRVC_INVALIDATED
-                        self._sequence.recovery_pending = False
-                        await self._repo.update_martingale_sequence(
-                            self._sequence.sequence_id,
-                            status=MartingaleStatus.MRVC_INVALIDATED,
-                            recovery_pending=False,
-                            updated_at=self._clock.utcnow(),
-                        )
-                    elif isinstance(self._sequence, dict):
-                        self._sequence["status"] = "mrvc_invalidated"
-                        await self._record_sequence(info, ref)
-                    self._sequence = None
-                self._recovery_pending = None
-                self._martingale_active = False
-                self.stakes.step = 0
-                self._schedule_reassessment(broker, recover.asset)
-                return
-
-            if mrvc_result.decision in (MRVCDecision.DATA_UNAVAILABLE, MRVCDecision.UNCERTAIN):
-                self._recovery_retry_at = self._clock.monotonic() + 5.0
-                return
+        if mrvc_result.decision in (MRVCDecision.DATA_UNAVAILABLE, MRVCDecision.UNCERTAIN):
+            retries = info.get("recovery_retries", 0) + 1
+            info["recovery_retries"] = retries
+            backoff = min(15.0, 3.0 + 1.5 * retries)
+            self._recovery_retry_at = self._clock.monotonic() + backoff
+            log.info(
+                "Recovery thesis check for user %s returned %s (%s); retrying in %.1fs (retry #%s, elapsed %.1fs/%.1fs)",
+                self.user_id, mrvc_result.decision.value, mrvc_result.reason, backoff, retries, now - settled_at_ts, RECOVERY_MAX_GRACE_SECONDS
+            )
+            return
 
         recover.meta["mrvc_approved_at"] = now
         recover.meta["msa_approved_at"] = now

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
@@ -27,7 +28,7 @@ ASSET_TICK_WAIT_SECONDS = 10.0
 ASSET_SUBSCRIBE_ATTEMPTS = 2
 ASSET_TICK_MAX_AGE_SECONDS = 5.0
 ASSET_REFRESH_SECONDS = 20.0
-ASSET_UNSUBSCRIBE_GRACE_SECONDS = 10 * 60
+ASSET_UNSUBSCRIBE_GRACE_SECONDS = int(os.environ.get('ASSET_UNSUBSCRIBE_GRACE_SECONDS', 10 * 60))
 
 
 @dataclass
@@ -610,6 +611,7 @@ class SignalScanner:
                 )
         if closed is not None and not self._paused:
             if closed.time not in state.signaled_candle_times:
+                snap = state.strategy.create_snapshot()
                 signal = state.strategy.on_closed_candles(
                     symbol,
                     tuple(state.candles.closed),
@@ -619,7 +621,13 @@ class SignalScanner:
                 if signal is not None:
                     # Trade Suitability Engine (TSE) evaluation
                     closed_candles = tuple(state.candles.closed)
-                    tse_res = self.tse.evaluate(closed_candles, signal.direction, asset=symbol, now=time.time())
+                    tse_res = self.tse.evaluate(
+                        closed_candles,
+                        signal.direction,
+                        asset=symbol,
+                        now=time.time(),
+                        setup=signal.setup,
+                    )
                     if tse_res.is_approved:
                         signal.context["tse"] = tse_res.to_dict()
                         signal.pre_close = False
@@ -630,10 +638,13 @@ class SignalScanner:
                         self._spawn(
                             self._publish_with_live_payout(signal), f"signal-{symbol}"
                         )
-                    elif tse_res.is_caution:
-                        logger.info("Signal %s on %s held for CAUTION: %s", signal.setup, symbol, tse_res.explanation)
                     else:
-                        logger.info("Signal %s on %s suppressed by TSE: %s", signal.setup, symbol, tse_res.explanation)
+                        # Revert strategy state so it does not remain frozen in AWAIT_CONTINUATION
+                        state.strategy.restore_snapshot(snap)
+                        if tse_res.is_caution:
+                            logger.info("Signal %s on %s held for CAUTION: %s", signal.setup, symbol, tse_res.explanation)
+                        else:
+                            logger.info("Signal %s on %s suppressed by TSE: %s", signal.setup, symbol, tse_res.explanation)
         elif not self._paused:
             # 5-second pre-close evaluation for Signal mode (timeframe - 5s mark)
             forming = state.candles.forming_candle

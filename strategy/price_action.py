@@ -200,6 +200,14 @@ class PriceActionStrategy:
         for index, candle in enumerate(history):
             self._process_candle(history[: index + 1], emit=False)
 
+    def create_snapshot(self) -> tuple:
+        """Create a snapshot of the strategy internal state for rollback if rejected by TSE or execution."""
+        return self._snapshot()
+
+    def restore_snapshot(self, snap: tuple) -> None:
+        """Restore strategy internal state from snapshot."""
+        self._restore(snap)
+
     def _snapshot(self) -> tuple:
         return (
             self._last_closed_time,
