@@ -505,7 +505,13 @@ class UserWorker:
                 "last_broker_response": self.last_broker_response,
                 "last_execution_asset": self.last_execution_asset,
                 "execution_connected": bool(self._broker is not None and self.status == WorkerStatus.RUNNING),
-                "market_data_connected": bool(self._feed is not None)}
+                "market_data_connected": bool(self._feed is not None and self._feed.status().get("market_data_ready", False)),
+                "unresolved_trade": {
+                    "sequence_id": self._sequence.sequence_id,
+                    "step": self._sequence.current_step,
+                    "status": self._sequence.status.value if hasattr(self._sequence.status, "value") else str(self._sequence.status),
+                    "asset": self._sequence.asset,
+                } if (self._sequence and getattr(self._sequence, "status", None) == MartingaleStatus.SETTLEMENT_UNKNOWN) else None}
 
     @property
     def follows_signals(self) -> bool:
@@ -672,7 +678,13 @@ class UserWorker:
     # -- one connected session ----------------------------------------------------------------
     async def _session(self, broker: BrokerClient, strategy: Strategy, s0: TradingSettings) -> None:
         follow = s0.follow_signals
-        symbols = () if follow else strategy.required_symbols(s0)
+        cur_active = self._selected_asset or s0.symbol_otc
+        req_syms = [cur_active]
+        if not follow:
+            for sym in strategy.required_symbols(s0):
+                if sym not in req_syms:
+                    req_syms.append(sym)
+        symbols = tuple(req_syms)
         self._broker = broker
         await self._adopt_open_trades(broker, s0.mode)
         await self._restore_martingale_sequence(broker, s0.mode)
@@ -725,17 +737,24 @@ class UserWorker:
                 if s.mode != s0.mode or s.strategy != s0.strategy or s.follow_signals != follow:
                     await self._drain(broker)
                     return  # only account/strategy changes reconnect
-                if not follow and strategy.required_symbols(s) != symbols:
-                    new_symbols = strategy.required_symbols(s)
-                    factory = self._strategies[s.strategy]
-                    strategy = MultiAssetStrategy(factory) if s.route_assets else factory()
-                    seed = getattr(strategy, "seed_history", None)
-                    if callable(seed) and s.symbol_otc in self._warm_history:
-                        seed(s.symbol_otc, self._warm_history.pop(s.symbol_otc))
+                cur_active = self._selected_asset or s.symbol_otc
+                wanted_syms = [cur_active]
+                if not follow:
+                    for sym in strategy.required_symbols(s):
+                        if sym not in wanted_syms:
+                            wanted_syms.append(sym)
+                new_symbols = tuple(wanted_syms)
+                if new_symbols != symbols:
+                    if not follow:
+                        factory = self._strategies[s.strategy]
+                        strategy = MultiAssetStrategy(factory) if s.route_assets else factory()
+                        seed = getattr(strategy, "seed_history", None)
+                        if callable(seed) and s.symbol_otc in self._warm_history:
+                            seed(s.symbol_otc, self._warm_history.pop(s.symbol_otc))
                     await self._feed.acquire(new_symbols)
                     await self._feed.release(symbols)
                     symbols = new_symbols
-                    if self.rotation:
+                    if not follow and self.rotation:
                         self.acknowledge_rotation(self.rotation['asset'])
                 try:
                     wake = getattr(strategy, "next_wake_seconds", None)
@@ -778,6 +797,11 @@ class UserWorker:
                             await self._route_and_trade(broker, batch, s, pushed=True)
                         continue
                     ticks = {sym: self._feed.latest(sym) for sym in symbols}
+                    active_sym = self._selected_asset or s.symbol_otc
+                    active_tick = ticks.get(active_sym)
+                    if active_tick is None or self._feed.age(active_sym) > 15.0:
+                        self._note("feed_waiting_ticks")
+                        continue
                     many = getattr(strategy, "on_tick_all", None)
                     if callable(many):
                         found = many(ticks, s)
@@ -1418,6 +1442,9 @@ class UserWorker:
             MartingaleStatus.SETTLEMENT_UNKNOWN,
             MartingaleStatus.INITIAL_TRADE_OPEN,
             MartingaleStatus.RECOVERY_TRADE_OPEN,
+            MartingaleStatus.PAUSED,
+            MartingaleStatus.RECOVERY_PENDING,
+            "active",
         ):
             log.info(
                 "Sequence %s already in status %s; skipping duplicate settlement application for %s",
@@ -1648,6 +1675,53 @@ class UserWorker:
                     )
             self._settlement_reconcile_attempts.pop(current_seq.sequence_id, None)
 
+    async def _resolve_unaccepted_submission(
+        self,
+        seq: MartingaleSequenceRecord,
+        last_trade: TradeRecord | None,
+        last_ref: str | None,
+    ) -> None:
+        """Safely resolve an order that was never accepted by the broker without inventing a loss."""
+        now = self._clock.utcnow()
+        if last_ref:
+            await self._repo.update_trade(
+                self.user_id,
+                last_ref,
+                status="failed",
+                error="order_not_accepted",
+                settled_at=now,
+            )
+        if seq.current_step == 0:
+            seq.status = MartingaleStatus.INITIAL_TRADE_OPEN
+            seq.recovery_pending = False
+            await self._repo.update_martingale_sequence(
+                seq.sequence_id,
+                status=seq.status,
+                recovery_pending=False,
+                updated_at=now,
+            )
+            self._sequence = None
+            self._martingale_active = False
+            self.stakes.step = 0
+            self._recovery_pending = None
+        else:
+            seq.status = MartingaleStatus.RECOVERY_PENDING
+            seq.recovery_pending = True
+            await self._repo.update_martingale_sequence(
+                seq.sequence_id,
+                status=seq.status,
+                recovery_pending=True,
+                updated_at=now,
+            )
+            self._sequence = seq
+            self.stakes.step = seq.current_step
+        self._settlement_reconcile_attempts.pop(seq.sequence_id, None)
+        log.info(
+            "Safely resolved unaccepted submission for sequence %s (step %d) without inventing a loss",
+            seq.sequence_id,
+            seq.current_step,
+        )
+
     async def _reconcile_settlement_unknown(self, broker: BrokerClient) -> None:
         """Periodically revisit unresolved Martingale settlements while the worker is running.
         Idempotent, bounded, with backoff. Never guesses."""
@@ -1684,9 +1758,8 @@ class UserWorker:
                 last_trade = next((t for t in recent if t.client_ref == last_ref), None)
 
             trade_id = (last_trade.broker_trade_id if last_trade else None) or last_trade_id
-            if not trade_id:
-                log.debug("No broker trade ID for sequence %s (ref %s); cannot reconcile", seq.sequence_id, last_ref)
-                self._settlement_reconcile_next_at = self._clock.monotonic() + self._settlement_reconcile_max
+            if (last_trade and last_trade.status == "failed") or not trade_id:
+                await self._resolve_unaccepted_submission(seq, last_trade, last_ref)
                 return
 
             # If trade was already marked settled in DB, apply outcome idempotently
@@ -1822,15 +1895,8 @@ class UserWorker:
                     return
                 elif out and out.result == "unknown":
                     outcome_res = None
-            elif last_trade.status in ("pending", "open", "unknown") and not trade_id:
-                # Never acknowledged by broker: mark SETTLEMENT_UNKNOWN safely
-                seq.status = MartingaleStatus.SETTLEMENT_UNKNOWN
-                seq.recovery_pending = False
-                await self._repo.update_martingale_sequence(
-                    seq.sequence_id, status=seq.status, recovery_pending=False, updated_at=self._clock.utcnow()
-                )
-                self._settlement_reconcile_next_at = self._clock.monotonic() + self._settlement_reconcile_base
-                self._note("settlement_unknown")
+            elif (last_trade.status in ("pending", "open", "unknown") and not trade_id) or last_trade.status == "failed":
+                await self._resolve_unaccepted_submission(seq, last_trade, last_ref)
                 return
 
         if seq.status == MartingaleStatus.SETTLEMENT_UNKNOWN or (last_trade and (outcome_res is None or outcome_res == "unknown")):

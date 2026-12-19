@@ -67,6 +67,12 @@ def build_runtime(cfg: Config, *, repo: Repository | None = None, keyring: KeyRi
 
     def feed_broker() -> BrokerClient | None:
         ssid = cfg.feed_ssid()
+        if not ssid:
+            try:
+                from config import load_ssid_safe
+                ssid = load_ssid_safe()
+            except Exception:
+                pass
         return broker_factory(ssid) if ssid else None
 
     feed = SharedMarketFeed(feed_broker, clock)

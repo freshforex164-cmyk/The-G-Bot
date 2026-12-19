@@ -219,14 +219,49 @@ class PocketOptionBroker:
             raise map_exception(exc) from None
 
     async def outcome(self, trade_id: str, timeout: float) -> TradeOutcome:
+        api = self._need()
+        # 1. Check if deal is already recorded in closed deals
         try:
-            trade = await self._need().check_win(trade_id, timeout_seconds=int(timeout))
+            get_deal = getattr(api, "get_closed_deal", None)
+            if callable(get_deal):
+                deal = get_deal(trade_id)
+                if asyncio.iscoroutine(deal):
+                    deal = await deal
+                if deal is not None:
+                    res = str(deal.get("result", "unknown")).lower()
+                    if res in {"win", "loss", "draw"}:
+                        profit = deal.get("profit")
+                        return TradeOutcome(res, float(profit) if profit is not None else None)
         except Exception as exc:
-            raise map_exception(exc) from None
-        result = str(trade.get("result", "unknown")).lower()
-        profit = trade.get("profit")
-        return TradeOutcome(result if result in {"win", "loss", "draw"} else "unknown",
-                            float(profit) if profit is not None else None)
+            log.debug("get_closed_deal for %s raised: %s", trade_id, exc)
+
+        # 2. Check via check_win
+        try:
+            trade = await api.check_win(trade_id, timeout_seconds=int(timeout))
+            result = str(trade.get("result", "unknown")).lower()
+            profit = trade.get("profit")
+            if result in {"win", "loss", "draw"}:
+                return TradeOutcome(result, float(profit) if profit is not None else None)
+        except Exception as exc:
+            log.debug("check_win for %s raised: %s", trade_id, exc)
+
+        # 3. Fallback: check closed_deals list
+        try:
+            all_closed = getattr(api, "closed_deals", None)
+            if callable(all_closed):
+                deals = all_closed()
+                if asyncio.iscoroutine(deals):
+                    deals = await deals
+                for d in deals or []:
+                    if str(d.get("id")) == str(trade_id):
+                        res = str(d.get("result", "unknown")).lower()
+                        if res in {"win", "loss", "draw"}:
+                            profit = d.get("profit")
+                            return TradeOutcome(res, float(profit) if profit is not None else None)
+        except Exception as exc:
+            log.debug("closed_deals lookup for %s raised: %s", trade_id, exc)
+
+        return TradeOutcome("unknown", None)
 
     async def ticks(self, symbol: str) -> AsyncIterator[float | dict]:
         try:

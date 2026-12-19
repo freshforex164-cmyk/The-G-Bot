@@ -3,7 +3,19 @@ from __future__ import annotations
 
 
 class AutotradeError(Exception):
-    pass
+    def __init__(self, code: str = "", reason: str = ""):
+        if reason:
+            super().__init__(f"{code}: {reason}" if code else reason)
+            self.code = code
+            self.reason = reason
+        elif code:
+            super().__init__(code)
+            self.code = code
+            self.reason = code
+        else:
+            super().__init__()
+            self.code = ""
+            self.reason = "" 
 
 
 class SessionExpired(AutotradeError):

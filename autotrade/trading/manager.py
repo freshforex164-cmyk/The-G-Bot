@@ -489,6 +489,177 @@ class TradingManager:
                 worker.experiment_state.config = updated
         return now_ts
 
+    async def admin_reconcile_sequence(
+        self, user_id: str, sequence_id: str | None = None, admin_uid: str | None = None
+    ) -> dict[str, Any]:
+        """Administrative reconciliation mechanism for exceptional cases.
+        Safely reconciles against live broker trade history and evidence.
+        Never allows marking an uncertain trade as a win or loss without supporting broker evidence.
+        """
+        async with self._lock(user_id):
+            s = await self.repo.get_settings(user_id)
+            seq = await self.repo.get_active_martingale_sequence(user_id, s.mode)
+            if not seq or (sequence_id and seq.sequence_id != sequence_id):
+                if sequence_id:
+                    seq = await self.repo.get_martingale_sequence(sequence_id)
+                if not seq:
+                    raise AutotradeError("no_such_sequence", "No active or matching Martingale sequence found")
+
+            last_ref = seq.recovery_client_refs[-1] if seq.recovery_client_refs else seq.initial_client_ref
+            last_trade_id = (
+                seq.recovery_broker_trade_ids[-1] if seq.recovery_broker_trade_ids else seq.initial_broker_trade_id
+            )
+            last_trade = None
+            if last_ref:
+                recent = await self.repo.recent_trades(user_id, 50, mode=s.mode)
+                last_trade = next((t for t in recent if t.client_ref == last_ref), None)
+
+            trade_id = (last_trade.broker_trade_id if last_trade else None) or last_trade_id
+
+            worker = self._workers.get(user_id)
+            broker = worker._broker if (worker and worker._broker) else None
+            owned_broker = False
+            if broker is None:
+                kind = "demo" if s.mode == "demo" else "real"
+                ssid = await self.vault.get(user_id, kind)
+                if not ssid:
+                    raise ReauthRequired(kind, "missing")
+                broker = self._factory(ssid)
+                await broker.connect()
+                owned_broker = True
+
+            try:
+                if not trade_id or (last_trade and last_trade.status == "failed"):
+                    if worker:
+                        await worker._resolve_unaccepted_submission(seq, last_trade, last_ref)
+                    else:
+                        from autotrade.trading.worker import MartingaleStatus
+                        now = self._clock.utcnow()
+                        if last_ref:
+                            await self.repo.update_trade(
+                                user_id, last_ref, status="failed", error="order_not_accepted", settled_at=now
+                            )
+                        if seq.current_step == 0:
+                            seq.status = MartingaleStatus.INITIAL_TRADE_OPEN
+                            seq.recovery_pending = False
+                        else:
+                            seq.status = MartingaleStatus.RECOVERY_PENDING
+                            seq.recovery_pending = True
+                        await self.repo.update_martingale_sequence(
+                            seq.sequence_id, status=seq.status, recovery_pending=seq.recovery_pending, updated_at=now
+                        )
+                    await self.repo.audit(user_id, "admin_settlement_order_rejected", {
+                        "sequence_id": seq.sequence_id,
+                        "admin_uid": admin_uid,
+                    })
+                    return {"reconciled": True, "action": "resolved_unaccepted_order", "sequence_id": seq.sequence_id}
+
+                out = None
+                fn_outcome = getattr(broker, "outcome", None)
+                if callable(fn_outcome):
+                    try:
+                        out = await fn_outcome(trade_id, timeout=8.0)
+                    except Exception as exc:
+                        log.warning("Admin reconcile broker.outcome failed for %s: %s", trade_id, exc)
+
+                if not out or out.result not in ("win", "loss", "draw"):
+                    await self.repo.audit(user_id, "admin_reconcile_rejected_no_evidence", {
+                        "sequence_id": seq.sequence_id,
+                        "trade_id": trade_id,
+                        "admin_uid": admin_uid,
+                    })
+                    raise AutotradeError(
+                        "broker_evidence_missing",
+                        f"Broker has not confirmed settlement for trade {trade_id}. Protected state retained; cannot manufacture outcome without evidence.",
+                    )
+
+                stake = (last_trade.stake if last_trade else None) or seq.current_stake
+                payout = last_trade.payout if last_trade else None
+                from autotrade.trading.worker import compute_profit, MartingaleStatus
+                profit = compute_profit(out, stake, payout)
+
+                if worker:
+                    await worker._apply_reconciled_settlement(broker, seq, last_trade, last_ref or "", out, profit)
+                else:
+                    settled_at = self._clock.utcnow()
+                    if last_ref:
+                        await self.repo.update_trade(
+                            user_id, last_ref, status="settled", outcome=out.result, profit=profit, settled_at=settled_at
+                        )
+                    if out.result == "win":
+                        seq.status = MartingaleStatus.COMPLETED_SUCCESS
+                        seq.accumulated_pnl = round(seq.accumulated_pnl + (profit or 0.0), 2)
+                        seq.last_confirmed_outcome = "win"
+                        seq.recovery_pending = False
+                        await self.repo.update_martingale_sequence(
+                            seq.sequence_id,
+                            status=seq.status,
+                            accumulated_pnl=seq.accumulated_pnl,
+                            last_confirmed_outcome="win",
+                            recovery_pending=False,
+                            updated_at=settled_at,
+                        )
+                    elif out.result == "loss":
+                        seq.accumulated_pnl = round(seq.accumulated_pnl + (profit or 0.0), 2)
+                        seq.last_confirmed_outcome = "loss"
+                        if seq.current_step < 2:
+                            seq.current_step += 1
+                            seq.status = MartingaleStatus.RECOVERY_PENDING
+                            seq.recovery_pending = True
+                            await self.repo.update_martingale_sequence(
+                                seq.sequence_id,
+                                status=seq.status,
+                                current_step=seq.current_step,
+                                current_stake=s.ladder_stake(seq.current_step),
+                                accumulated_pnl=seq.accumulated_pnl,
+                                last_confirmed_outcome="loss",
+                                recovery_pending=True,
+                                updated_at=settled_at,
+                            )
+                        else:
+                            seq.status = MartingaleStatus.COMPLETED_LOSS
+                            seq.recovery_pending = False
+                            await self.repo.update_martingale_sequence(
+                                seq.sequence_id,
+                                status=seq.status,
+                                accumulated_pnl=seq.accumulated_pnl,
+                                last_confirmed_outcome="loss",
+                                recovery_pending=False,
+                                updated_at=settled_at,
+                            )
+                    elif out.result == "draw":
+                        seq.accumulated_pnl = round(seq.accumulated_pnl + (profit or 0.0), 2)
+                        seq.last_confirmed_outcome = "draw"
+                        await self.repo.update_martingale_sequence(
+                            seq.sequence_id,
+                            status=seq.status,
+                            accumulated_pnl=seq.accumulated_pnl,
+                            last_confirmed_outcome="draw",
+                            updated_at=settled_at,
+                        )
+
+                await self.repo.audit(user_id, "admin_settlement_reconciled", {
+                    "sequence_id": seq.sequence_id,
+                    "trade_id": trade_id,
+                    "outcome": out.result,
+                    "profit": profit,
+                    "admin_uid": admin_uid,
+                    "broker_verified": True,
+                })
+                return {
+                    "reconciled": True,
+                    "sequence_id": seq.sequence_id,
+                    "outcome": out.result,
+                    "profit": profit,
+                    "status": seq.status.value if hasattr(seq.status, "value") else str(seq.status),
+                }
+            finally:
+                if owned_broker and broker is not None:
+                    try:
+                        await broker.close()
+                    except Exception:
+                        pass
+
     async def shutdown(self) -> None:
         for t in self._tasks.values():
             t.cancel()

@@ -339,6 +339,8 @@ def create_app(rt: Runtime, auth: Callable[..., Principal] | None = None, *,
     async def healthz() -> dict[str, Any]:
         feed_st = rt.feed.status()
         is_ready = bool(feed_st.get("market_data_ready", False))
+        active_count = rt.manager.active_count()
+        execution_ready = is_ready and not rt.manager.halted and active_count > 0
         return {
             "ok": True,
             "api_status": "available",
@@ -347,6 +349,8 @@ def create_app(rt: Runtime, auth: Callable[..., Principal] | None = None, *,
             "connection_health": feed_st.get("health_state", "UNKNOWN"),
             "feed": feed_st,
             "halted": rt.manager.halted,
+            "active_workers": active_count,
+            "execution_ready": execution_ready,
             "memory": container_memory(),
         }
 
@@ -787,6 +791,26 @@ def create_app(rt: Runtime, auth: Callable[..., Principal] | None = None, *,
         return Response(status_code=204)
 
     # ---- operator kill switch ------------------------------------------------------------
+    @app.post("/admin/reconcile")
+    async def admin_reconcile(
+        req: Request,
+        p: Principal = Depends(full),
+    ) -> dict[str, Any]:
+        if not p.is_admin:
+            raise HTTPException(403, "admin only")
+        body = await req.json()
+        user_id = str(body.get("user_id", "")).strip()
+        sequence_id = body.get("sequence_id")
+        if not user_id:
+            raise HTTPException(status_code=400, detail="user_id is required")
+        try:
+            return await rt.manager.admin_reconcile_sequence(
+                user_id, sequence_id=sequence_id, admin_uid=p.user_id
+            )
+        except AutotradeError as exc:
+            status_code = 409 if exc.code == "broker_evidence_missing" else 400
+            raise HTTPException(status_code=status_code, detail=exc.reason)
+
     @app.post("/admin/halt", status_code=204)
     async def halt(p: Principal = Depends(full)):
         if not p.is_admin:
